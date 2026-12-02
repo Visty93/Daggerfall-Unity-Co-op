@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
 using FullSerializer;
@@ -37,6 +38,8 @@ public sealed class DedicatedServerConfig
     {
         public bool leaderControlsTime = true;
         public string questSync = "full";
+        public bool restTogether = true;
+        public bool travelTogether = false;
     }
 
     [Serializable]
@@ -74,15 +77,19 @@ public sealed class DedicatedServerConfig
         public int groupWipeExteriorRadiusMeters = 200;
     }
 
-    public static DedicatedServerConfig Load(DfuDedicatedServerOptions options, out string path)
+    internal static string ResolvePath(DfuDedicatedServerOptions options)
     {
         string baseDirectory = Path.GetDirectoryName(Application.dataPath);
-        bool explicitPath = !string.IsNullOrEmpty(options.ConfigPath);
-        string requested = explicitPath ? options.ConfigPath : "DedicatedServer.json";
-        path = Path.GetFullPath(Path.IsPathRooted(requested) ? requested : Path.Combine(baseDirectory, requested));
+        string requested = string.IsNullOrEmpty(options.ConfigPath) ? "DedicatedServer.json" : options.ConfigPath;
+        return Path.GetFullPath(Path.IsPathRooted(requested) ? requested : Path.Combine(baseDirectory, requested));
+    }
+
+    public static DedicatedServerConfig Load(DfuDedicatedServerOptions options, out string path)
+    {
+        path = ResolvePath(options);
         if (!File.Exists(path))
         {
-            if (explicitPath)
+            if (!string.IsNullOrEmpty(options.ConfigPath))
                 throw new FileNotFoundException("The -dfu-config file does not exist.", path);
             var defaults = new DedicatedServerConfig();
             // Never overwrite an existing operator's configuration.
@@ -101,6 +108,23 @@ public sealed class DedicatedServerConfig
         ApplyObject(result, fsJsonParser.Parse(json), "config");
         result.Validate();
         return result;
+    }
+
+    internal static Dictionary<string, bool> ParseModOverrides(string json)
+    {
+        var settings = fsJsonParser.Parse(json);
+        fsData entries;
+        if (settings == null || !settings.IsDictionary || !settings.AsDictionary.TryGetValue("mods", out entries) || !entries.IsDictionary)
+            throw new FormatException("Expected a mods object mapping mod filenames to true or false.");
+
+        var overrides = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in entries.AsDictionary)
+        {
+            if (string.IsNullOrWhiteSpace(entry.Key) || !entry.Value.IsBool)
+                throw new FormatException("Each mod filename must have a true or false value.");
+            overrides.Add(entry.Key.Trim(), entry.Value.AsBool);
+        }
+        return overrides;
     }
 
     static void ApplyObject(object target, fsData data, string path)

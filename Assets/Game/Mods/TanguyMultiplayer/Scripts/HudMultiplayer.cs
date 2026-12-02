@@ -40,6 +40,7 @@ public class HudMultiplayer : MonoBehaviour
     GameObject paperdollTurnButton;
     GameObject paperdollBobButton;
     GameObject paperdollAttackButton;
+    GameObject directionArrowButton;
     // Host-controlled DEFAULT for future parties. Live party policies are only edited
     // in the Party window by its current leader, never from this menu.
     GameObject hostQuestDefaultsLauncher;
@@ -126,12 +127,15 @@ public class HudMultiplayer : MonoBehaviour
             if (!pauseMenuOpen && wasPauseMenuOpen)
                 CloseRuntimeOptionsPanels();
             wasPauseMenuOpen = pauseMenuOpen;
-            canvas.enabled = pauseMenuOpen;
-            raycaster.enabled = pauseMenuOpen;
+            var browser = connectionManager != null ? connectionManager.GetComponent<CoopServerBrowser>() : null;
+            if (browser != null) browser.SetMenuVisible(pauseMenuOpen);
+            bool browserOpen = browser != null && browser.Visible;
+            canvas.enabled = pauseMenuOpen && !browserOpen;
+            raycaster.enabled = pauseMenuOpen && !browserOpen;
 
             bool connected = PlayerMultiplayer.state != 0 ||
                 NetworkServer.active || NetworkClient.isConnected;
-            bool connectionBusy = connected || NetworkClient.active;
+            bool connectionBusy = connected || NetworkClient.active || (steamLobby != null && steamLobby.IsBusy);
             RefreshLegacyOptionsAvailability();
             RefreshPaperdollDisplaySetting();
             RefreshHostQuestDefaultsSetting();
@@ -183,7 +187,7 @@ public class HudMultiplayer : MonoBehaviour
             // attempt so its Cancel button still works.
             if (connectionManager != null)
             {
-                bool showDirectHud = pauseMenuOpen && directMode && !connected;
+                bool showDirectHud = pauseMenuOpen && directMode && !connected && !browserOpen;
                 connectionManager.ShowDirectNetworkHud(showDirectHud);
             }
 
@@ -239,7 +243,7 @@ public class HudMultiplayer : MonoBehaviour
         else if (hostQuestDefaultsPanel != null && hostQuestDefaultsPanel.activeSelf)
             ScaleOptionsPage(hostQuestDefaultsPanel, 550f, 500f);
         else if (paperdollSettingsPanel != null && paperdollSettingsPanel.activeSelf)
-            ScaleOptionsPage(paperdollSettingsPanel, 510f, 435f);
+            ScaleOptionsPage(paperdollSettingsPanel, 510f, 500f);
         else if (respawnSettingsPanel != null && respawnSettingsPanel.activeSelf)
             ScaleOptionsPage(respawnSettingsPanel, 590f, 535f);
         else if (advancedRespawnSettingsPanel != null && advancedRespawnSettingsPanel.activeSelf)
@@ -1024,7 +1028,7 @@ public class HudMultiplayer : MonoBehaviour
         paperdollDisplayButton.SetActive(true);
 
         RectTransform panel = SettingsRect("Player appearance panel", canvas.transform,
-            new Vector2(510, 435), Vector2.zero);
+            new Vector2(510, 500), Vector2.zero);
         panel.anchorMin = panel.anchorMax = panel.pivot = new Vector2(0.5f, 0.5f);
         panel.gameObject.AddComponent<UnityEngine.UI.Image>().color = new Color(0.08f, 0.08f, 0.08f, 0.98f);
         paperdollSettingsPanel = panel.gameObject;
@@ -1036,7 +1040,8 @@ public class HudMultiplayer : MonoBehaviour
         paperdollModeButton = CreateAppearanceOptionButton(panel, "Appearance mode",
             "Others: Animated sprites", -92f, () =>
             {
-                PlayerAssets.UseRemotePaperdolls = !PlayerAssets.UseRemotePaperdolls;
+                PlayerAssets.RemoteAppearanceMode = (PlayerAssets.RemotePlayerAppearanceMode)
+                    (((int)PlayerAssets.RemoteAppearanceMode + 1) % 3);
                 RefreshPaperdollDisplaySetting();
             });
         paperdollTurnButton = CreateAppearanceOptionButton(panel, "Paperdoll facing mode",
@@ -1057,8 +1062,15 @@ public class HudMultiplayer : MonoBehaviour
                 PlayerAssets.RemotePaperdollAttacksEnabled = !PlayerAssets.RemotePaperdollAttacksEnabled;
                 RefreshPaperdollDisplaySetting();
             });
+        directionArrowButton = CreateAppearanceOptionButton(panel, "Direction arrow placement",
+            "Direction arrow: Off", -348f, () =>
+            {
+                RemotePlayerDirectionArrow.Placement = (RemotePlayerDirectionArrow.ArrowPlacement)
+                    (((int)RemotePlayerDirectionArrow.Placement + 1) % 3);
+                RefreshPaperdollDisplaySetting();
+            });
         GameObject back = CreateAppearanceOptionButton(panel, "Back to multiplayer options",
-            "Back", -356f, ClosePaperdollSettings);
+            "Back", -420f, ClosePaperdollSettings);
         RectTransform backRect = back != null ? back.GetComponent<RectTransform>() : null;
         if (backRect != null) backRect.sizeDelta = new Vector2(150, 40);
         paperdollSettingsPanel.SetActive(false);
@@ -1097,7 +1109,7 @@ public class HudMultiplayer : MonoBehaviour
         existingOptionsPanel.SetActive(false);
         paperdollSettingsPanel.SetActive(true);
         paperdollSettingsPanel.transform.SetAsLastSibling();
-        ScaleOptionsPage(paperdollSettingsPanel, 510, 435);
+        ScaleOptionsPage(paperdollSettingsPanel, 510, 500);
     }
 
     void ClosePaperdollSettings()
@@ -1135,8 +1147,15 @@ public class HudMultiplayer : MonoBehaviour
     void RefreshPaperdollDisplaySetting()
     {
         if (paperdollModeButton != null)
-            SetButtonText(paperdollModeButton,
-                PlayerAssets.UseRemotePaperdolls ? "Others: Paperdolls" : "Others: Animated sprites");
+        {
+            string mode = "Animated sprites";
+            switch (PlayerAssets.RemoteAppearanceMode)
+            {
+                case PlayerAssets.RemotePlayerAppearanceMode.Paperdolls: mode = "Paperdolls"; break;
+                case PlayerAssets.RemotePlayerAppearanceMode.Hybrid: mode = "Hybrid"; break;
+            }
+            SetButtonText(paperdollModeButton, "Others: " + mode);
+        }
         if (paperdollTurnButton != null)
         {
             string facing = "Camera";
@@ -1145,9 +1164,12 @@ public class HudMultiplayer : MonoBehaviour
                 case 1: facing = "Mirrored back"; break;
                 case 2: facing = "Same face back"; break;
             }
+            if (PlayerAssets.RemoteAppearanceMode == PlayerAssets.RemotePlayerAppearanceMode.Hybrid)
+                facing = "Front only";
             SetButtonText(paperdollTurnButton, "Paperdoll turn: " + facing);
             var button = paperdollTurnButton.GetComponent<UnityEngine.UI.Button>();
-            if (button != null) button.interactable = PlayerAssets.UseRemotePaperdolls;
+            if (button != null) button.interactable = PlayerAssets.RemoteAppearanceMode ==
+                PlayerAssets.RemotePlayerAppearanceMode.Paperdolls;
         }
         if (paperdollBobButton != null)
         {
@@ -1162,6 +1184,16 @@ public class HudMultiplayer : MonoBehaviour
                 PlayerAssets.RemotePaperdollAttacksEnabled ? "Paperdoll attacks: On" : "Paperdoll attacks: Off");
             var button = paperdollAttackButton.GetComponent<UnityEngine.UI.Button>();
             if (button != null) button.interactable = PlayerAssets.UseRemotePaperdolls;
+        }
+        if (directionArrowButton != null)
+        {
+            string placement = "Off";
+            switch (RemotePlayerDirectionArrow.Placement)
+            {
+                case RemotePlayerDirectionArrow.ArrowPlacement.Above: placement = "Above character"; break;
+                case RemotePlayerDirectionArrow.ArrowPlacement.Under: placement = "Under character"; break;
+            }
+            SetButtonText(directionArrowButton, "Direction arrow: " + placement);
         }
     }
 
@@ -1517,7 +1549,9 @@ public class HudMultiplayer : MonoBehaviour
         // Label is the other mode the button will switch to. The status text always
         // states which mode is currently selected.
         SetButtonText(connectionModeButton, directMode ? "Steam" : "Direct IP");
-        SetButtonText(host, "Steam Host");
+        var browser = connectionManager != null ? connectionManager.GetComponent<CoopServerBrowser>() : null;
+        SetButtonText(host, browser != null && browser.Settings != null && browser.Settings.listed
+            ? "Host publicly" : "Host privately");
     }
 
     bool isPauseMenu(UserInterfaceManager uiManager)
@@ -1689,7 +1723,7 @@ public class HudMultiplayer : MonoBehaviour
 
         if (connectionManager != null)
         {
-            connectionManager.HostSteam();
+            connectionManager.GetComponent<CoopServerBrowser>().StartPlayerHost();
             return;
         }
 

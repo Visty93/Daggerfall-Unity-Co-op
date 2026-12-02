@@ -29,7 +29,9 @@ namespace Mirror.FizzySteam
       connToMirrorID = new BidirectionalDictionary<HSteamNetConnection, int>();
       steamIDToMirrorID = new BidirectionalDictionary<CSteamID, int>();
       nextConnectionID = 1;
-      c_onConnectionChange = Callback<SteamNetConnectionStatusChangedCallback_t>.Create(OnConnectionStatusChanged);
+      c_onConnectionChange = DfuDedicatedServerOptions.Requested
+        ? Callback<SteamNetConnectionStatusChangedCallback_t>.CreateGameServer(OnConnectionStatusChanged)
+        : Callback<SteamNetConnectionStatusChangedCallback_t>.Create(OnConnectionStatusChanged);
     }
 
     public static NextServer CreateServer(FizzySteamworks transport, int maxConnections)
@@ -41,12 +43,8 @@ namespace Mirror.FizzySteam
       s.OnReceivedData += (id, data, ch) => transport.OnServerDataReceived.Invoke(id, new ArraySegment<byte>(data), ch);
       s.OnReceivedError += (id, exception) => transport.OnServerError.Invoke(id, exception);
 
-      if (!SteamManager.Initialized)
-      {
-        Debug.LogError("SteamWorks not initialized.");
-      }
-
-      s.Host();
+      try { s.Host(); }
+      catch { s.c_onConnectionChange.Dispose(); throw; }
 
       return s;
     }
@@ -54,24 +52,29 @@ namespace Mirror.FizzySteam
     private void Host()
     {
       SteamNetworkingConfigValue_t[] options = new SteamNetworkingConfigValue_t[] { };
-      listenSocket = SteamNetworkingSockets.CreateListenSocketP2P(0, options.Length, options);
+      listenSocket = DfuDedicatedServerOptions.Requested
+        ? SteamGameServerNetworkingSockets.CreateListenSocketP2P(0, options.Length, options)
+        : SteamNetworkingSockets.CreateListenSocketP2P(0, options.Length, options);
+      if (listenSocket == HSteamListenSocket.Invalid)
+        throw new InvalidOperationException("Steam could not open the P2P listen socket.");
     }
 
     private void OnConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t param)
     {
+      if (param.m_info.m_hListenSocket != listenSocket) return;
       ulong clientSteamID = param.m_info.m_identityRemote.GetSteamID64();
       if (param.m_info.m_eState == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_Connecting)
       {
         if (connToMirrorID.Count >= maxConnections)
         {
           Debug.Log($"Incoming connection {clientSteamID} would exceed max connection count. Rejecting.");
-          SteamNetworkingSockets.CloseConnection(param.m_hConn, 0, "Max Connection Count", false);
+          ClosePeer(param.m_hConn, 0, "Max Connection Count", false);
           return;
         }
 
         EResult res;
 
-        if ((res = SteamNetworkingSockets.AcceptConnection(param.m_hConn)) == EResult.k_EResultOK)
+        if ((res = (DfuDedicatedServerOptions.Requested ? SteamGameServerNetworkingSockets.AcceptConnection(param.m_hConn) : SteamNetworkingSockets.AcceptConnection(param.m_hConn))) == EResult.k_EResultOK)
         {
           Debug.Log($"Accepting connection {clientSteamID}");
         }
@@ -101,10 +104,16 @@ namespace Mirror.FizzySteam
       }
     }
 
+    private static void ClosePeer(HSteamNetConnection connection, int reason, string message, bool linger)
+    {
+      if (DfuDedicatedServerOptions.Requested) SteamGameServerNetworkingSockets.CloseConnection(connection, reason, message, linger);
+      else SteamNetworkingSockets.CloseConnection(connection, reason, message, linger);
+    }
+
     private void InternalDisconnect(int connId, HSteamNetConnection socket)
     {
       OnDisconnected.Invoke(connId);
-      SteamNetworkingSockets.CloseConnection(socket, 0, "Graceful disconnect", false);
+      ClosePeer(socket, 0, "Graceful disconnect", false);
       connToMirrorID.Remove(connId);
       steamIDToMirrorID.Remove(connId);
       Debug.Log($"Client with ConnectionID {connId} disconnected.");
@@ -115,7 +124,7 @@ namespace Mirror.FizzySteam
       if (connToMirrorID.TryGetValue(connectionId, out HSteamNetConnection conn))
       {
         Debug.Log($"Connection id {connectionId} disconnected.");
-        SteamNetworkingSockets.CloseConnection(conn, 0, "Disconnected by server", false);
+        ClosePeer(conn, 0, "Disconnected by server", false);
         steamIDToMirrorID.Remove(connectionId);
         connToMirrorID.Remove(connectionId);
         OnDisconnected(connectionId);
@@ -130,7 +139,8 @@ namespace Mirror.FizzySteam
     {
       foreach (HSteamNetConnection conn in connToMirrorID.FirstTypes)
       {
-        SteamNetworkingSockets.FlushMessagesOnConnection(conn);
+        if (DfuDedicatedServerOptions.Requested) SteamGameServerNetworkingSockets.FlushMessagesOnConnection(conn);
+        else SteamNetworkingSockets.FlushMessagesOnConnection(conn);
       }
     }
 
@@ -143,7 +153,7 @@ namespace Mirror.FizzySteam
           IntPtr[] ptrs = new IntPtr[MAX_MESSAGES];
           int messageCount;
 
-          if ((messageCount = SteamNetworkingSockets.ReceiveMessagesOnConnection(conn, ptrs, MAX_MESSAGES)) > 0)
+          if ((messageCount = (DfuDedicatedServerOptions.Requested ? SteamGameServerNetworkingSockets.ReceiveMessagesOnConnection(conn, ptrs, MAX_MESSAGES) : SteamNetworkingSockets.ReceiveMessagesOnConnection(conn, ptrs, MAX_MESSAGES))) > 0)
           {
             for (int i = 0; i < messageCount; i++)
             {
@@ -194,7 +204,8 @@ namespace Mirror.FizzySteam
 
     public void Shutdown()
     {
-      SteamNetworkingSockets.CloseListenSocket(listenSocket);
+      if (DfuDedicatedServerOptions.Requested) SteamGameServerNetworkingSockets.CloseListenSocket(listenSocket);
+        else SteamNetworkingSockets.CloseListenSocket(listenSocket);
 
       if (c_onConnectionChange != null)
       {

@@ -41,6 +41,12 @@ namespace Steamworks {
 		private VTable m_VTable;
 		private IntPtr m_pVTable;
 		private GCHandle m_pGCHandle;
+#if !NOTHISPTR
+		private GCHandle m_self;
+		private static ISteamMatchmakingServerListResponse Target(IntPtr instance) {
+			return (ISteamMatchmakingServerListResponse)GCHandle.FromIntPtr(Marshal.ReadIntPtr(instance, IntPtr.Size)).Target;
+		}
+#endif
 		private ServerResponded m_ServerResponded;
 		private ServerFailedToRespond m_ServerFailedToRespond;
 		private RefreshComplete m_RefreshComplete;
@@ -61,7 +67,14 @@ namespace Steamworks {
 			m_pVTable = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(VTable)));
 			Marshal.StructureToPtr(m_VTable, m_pVTable, false);
 
+			#if NOTHISPTR
 			m_pGCHandle = GCHandle.Alloc(m_pVTable, GCHandleType.Pinned);
+#else
+			// Native object layout: vtable pointer followed by a managed owner handle.
+			// Static thunks can be reverse-P/Invoked by IL2CPP on x64.
+			m_self = GCHandle.Alloc(this, GCHandleType.Weak);
+			m_pGCHandle = GCHandle.Alloc(new IntPtr[] { m_pVTable, GCHandle.ToIntPtr(m_self) }, GCHandleType.Pinned);
+#endif
 		}
 
 		~ISteamMatchmakingServerListResponse() {
@@ -69,6 +82,9 @@ namespace Steamworks {
 				Marshal.FreeHGlobal(m_pVTable);
 			}
 
+			#if !NOTHISPTR
+			if (m_self.IsAllocated) m_self.Free();
+#endif
 			if (m_pGCHandle.IsAllocated) {
 				m_pGCHandle.Free();
 			}
@@ -118,30 +134,33 @@ namespace Steamworks {
 		private delegate void InternalServerFailedToRespond(IntPtr thisptr, HServerListRequest hRequest, int iServer);
 		[UnmanagedFunctionPointer(CallingConvention.ThisCall)]
 		private delegate void InternalRefreshComplete(IntPtr thisptr, HServerListRequest hRequest, EMatchMakingServerResponse response);
-		private void InternalOnServerResponded(IntPtr thisptr, HServerListRequest hRequest, int iServer) {
+		[AOT.MonoPInvokeCallback(typeof(InternalServerResponded))]
+		private static void InternalOnServerResponded(IntPtr thisptr, HServerListRequest hRequest, int iServer) {
 			try
 			{
-				m_ServerResponded(hRequest, iServer);
+				Target(thisptr).m_ServerResponded(hRequest, iServer);
 			}
 			catch (Exception e)
 			{
 				CallbackDispatcher.ExceptionHandler(e);
 			}
 		}
-		private void InternalOnServerFailedToRespond(IntPtr thisptr, HServerListRequest hRequest, int iServer) {
+		[AOT.MonoPInvokeCallback(typeof(InternalServerFailedToRespond))]
+		private static void InternalOnServerFailedToRespond(IntPtr thisptr, HServerListRequest hRequest, int iServer) {
 			try
 			{
-				m_ServerFailedToRespond(hRequest, iServer);
+				Target(thisptr).m_ServerFailedToRespond(hRequest, iServer);
 			}
 			catch (Exception e)
 			{
 				CallbackDispatcher.ExceptionHandler(e);
 			}
 		}
-		private void InternalOnRefreshComplete(IntPtr thisptr, HServerListRequest hRequest, EMatchMakingServerResponse response) {
+		[AOT.MonoPInvokeCallback(typeof(InternalRefreshComplete))]
+		private static void InternalOnRefreshComplete(IntPtr thisptr, HServerListRequest hRequest, EMatchMakingServerResponse response) {
 			try
 			{
-				m_RefreshComplete(hRequest, response);
+				Target(thisptr).m_RefreshComplete(hRequest, response);
 			}
 			catch (Exception e)
 			{
@@ -399,6 +418,12 @@ namespace Steamworks {
 		private VTable m_VTable;
 		private IntPtr m_pVTable;
 		private GCHandle m_pGCHandle;
+#if !NOTHISPTR
+		private GCHandle m_self;
+		private static ISteamMatchmakingRulesResponse Target(IntPtr instance) {
+			return (ISteamMatchmakingRulesResponse)GCHandle.FromIntPtr(Marshal.ReadIntPtr(instance, IntPtr.Size)).Target;
+		}
+#endif
 		private RulesResponded m_RulesResponded;
 		private RulesFailedToRespond m_RulesFailedToRespond;
 		private RulesRefreshComplete m_RulesRefreshComplete;
@@ -419,7 +444,14 @@ namespace Steamworks {
 			m_pVTable = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(VTable)));
 			Marshal.StructureToPtr(m_VTable, m_pVTable, false);
 
+			#if NOTHISPTR
 			m_pGCHandle = GCHandle.Alloc(m_pVTable, GCHandleType.Pinned);
+#else
+			// Native object layout: vtable pointer followed by a managed owner handle.
+			// Static thunks can be reverse-P/Invoked by IL2CPP on x64.
+			m_self = GCHandle.Alloc(this, GCHandleType.Weak);
+			m_pGCHandle = GCHandle.Alloc(new IntPtr[] { m_pVTable, GCHandle.ToIntPtr(m_self) }, GCHandleType.Pinned);
+#endif
 		}
 
 		~ISteamMatchmakingRulesResponse() {
@@ -427,6 +459,9 @@ namespace Steamworks {
 				Marshal.FreeHGlobal(m_pVTable);
 			}
 
+			#if !NOTHISPTR
+			if (m_self.IsAllocated) m_self.Free();
+#endif
 			if (m_pGCHandle.IsAllocated) {
 				m_pGCHandle.Free();
 			}
@@ -455,14 +490,17 @@ namespace Steamworks {
 		public delegate void InternalRulesFailedToRespond(IntPtr thisptr);
 		[UnmanagedFunctionPointer(CallingConvention.ThisCall)]
 		public delegate void InternalRulesRefreshComplete(IntPtr thisptr);
-		private void InternalOnRulesResponded(IntPtr thisptr, IntPtr pchRule, IntPtr pchValue) {
-			m_RulesResponded(InteropHelp.PtrToStringUTF8(pchRule), InteropHelp.PtrToStringUTF8(pchValue));
+		[AOT.MonoPInvokeCallback(typeof(InternalRulesResponded))]
+		private static void InternalOnRulesResponded(IntPtr thisptr, IntPtr pchRule, IntPtr pchValue) {
+			Target(thisptr).m_RulesResponded(InteropHelp.PtrToStringUTF8(pchRule), InteropHelp.PtrToStringUTF8(pchValue));
 		}
-		private void InternalOnRulesFailedToRespond(IntPtr thisptr) {
-			m_RulesFailedToRespond();
+		[AOT.MonoPInvokeCallback(typeof(InternalRulesFailedToRespond))]
+		private static void InternalOnRulesFailedToRespond(IntPtr thisptr) {
+			Target(thisptr).m_RulesFailedToRespond();
 		}
-		private void InternalOnRulesRefreshComplete(IntPtr thisptr) {
-			m_RulesRefreshComplete();
+		[AOT.MonoPInvokeCallback(typeof(InternalRulesRefreshComplete))]
+		private static void InternalOnRulesRefreshComplete(IntPtr thisptr) {
+			Target(thisptr).m_RulesRefreshComplete();
 		}
 #endif
 

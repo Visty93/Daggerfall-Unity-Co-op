@@ -9,12 +9,17 @@ using DaggerfallWorkshop;
 // No extra network listener; all Unity work executes from Update on the main thread.
 public sealed class DedicatedServerAdmin : MonoBehaviour
 {
-    [Serializable] public sealed class Status
+    [Serializable] public class Status
     {
         public string session, utc;
         public int players, connections, maxPlayers, enemies, serverOwnedEnemies, clientOwnedEnemies;
         public int activeEnemies, inactiveEnemies, deactivatedEnemies, testEnemies, passiveTestEnemies, dungeons, pendingDungeons;
         public double averageFrameMs, unityAllocatedMiB;
+    }
+    // Extend the JSON status while keeping the original Unity type layout stable.
+    [Serializable] sealed class StatusWithRoster : Status
+    {
+        public CoopPlayerRoster.Player[] roster;
     }
     [Serializable] sealed class Request { public string session, command; }
     [Serializable] sealed class Reply { public string session, command, result, utc; public bool success; }
@@ -36,13 +41,12 @@ public sealed class DedicatedServerAdmin : MonoBehaviour
 
     public static Status ReadStatistics()
     {
-        var s = new Status();
+        var s = new StatusWithRoster();
         s.utc = DateTime.UtcNow.ToString("o");
         s.maxPlayers = NetworkManager.singleton != null ? NetworkManager.singleton.maxConnections : 0;
         s.connections = NetworkServer.connections.Count;
-        foreach (var c in NetworkServer.connections.Values)
-            if (c != null && c.isAuthenticated && c.identity != null && c.identity.GetComponent<PlayerMultiplayer>() != null)
-                s.players++;
+        s.roster = CoopPlayerRoster.ReadServerPlayers();
+        s.players = s.roster.Length;
         foreach (var id in NetworkServer.spawned.Values)
         {
             if (id == null) continue;
@@ -126,11 +130,25 @@ public sealed class DedicatedServerAdmin : MonoBehaviour
                 string[] words = (request.command ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
                 if (words.Length == 0) throw new InvalidOperationException("Empty command.");
                 if (words[0].Equals("serverstats", StringComparison.OrdinalIgnoreCase)) reply.result = StatisticsText();
+                else if (words[0].Equals("players", StringComparison.OrdinalIgnoreCase))
+                {
+                    var roster = CoopPlayerRoster.ReadServerPlayers();
+                    reply.result = roster.Length + "/" + NetworkManager.singleton.maxConnections + " players.";
+                    if (roster.Length > 0)
+                        reply.result += Environment.NewLine + string.Join(Environment.NewLine, roster.Select(player => "#" + player.id + "  " + player.name));
+                }
+                else if (words[0].Equals("kick", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (words.Length != 2 || !uint.TryParse(words[1], out uint id) || id == 0)
+                        throw new InvalidOperationException("Usage: kick <player ID>. Use players to see IDs.");
+                    if (!CoopPlayerRoster.Kick(id)) throw new InvalidOperationException("That player is no longer connected.");
+                    reply.result = "Kicked player #" + id + ".";
+                }
                 else if (words[0].Equals("help", StringComparison.OrdinalIgnoreCase))
-                    reply.result = "serverstats | dungeongrid status | dungeongrid clear | dungeongrid spawn <1..500> <region> [enemies|remote-test]";
+                    reply.result = "players | kick <player ID> | serverstats | dungeongrid status | dungeongrid clear | dungeongrid spawn <1..500> <region> [enemies|remote-test]";
                 else if (words[0].Equals("dungeongrid", StringComparison.OrdinalIgnoreCase))
                     reply.result = NetworkDungeonGrid.Command(words.Skip(1).ToArray());
-                else throw new InvalidOperationException("Supported commands: help, serverstats, dungeongrid.");
+                else throw new InvalidOperationException("Supported commands: help, players, kick, serverstats, dungeongrid.");
                 reply.success = true;
             }
             catch (Exception e) { reply.result = e.Message; reply.success = false; }

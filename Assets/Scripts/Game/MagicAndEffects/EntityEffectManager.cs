@@ -2623,8 +2623,20 @@ namespace DaggerfallWorkshop.Game.MagicAndEffects
                 return;
 
             Vector3 aimDirection = Vector3.zero;
+            float cameraHeightOffset = float.NaN;
             if (GameManager.Instance != null && GameManager.Instance.MainCamera != null)
-                aimDirection = GameManager.Instance.MainCamera.transform.forward;
+            {
+                Transform cameraTransform = GameManager.Instance.MainCamera.transform;
+                aimDirection = cameraTransform.forward;
+                if (GameManager.Instance.PlayerObject != null)
+                {
+                    // PositionMultiplayer mirrors PlayerObject's world-space root.
+                    // Send the relative Y only, independent of dungeon grid and
+                    // floating-origin coordinates, rather than estimating eye level.
+                    cameraHeightOffset = cameraTransform.position.y -
+                        GameManager.Instance.PlayerObject.transform.position.y;
+                }
+            }
 
             if (aimDirection == Vector3.zero && GameManager.Instance != null && GameManager.Instance.PlayerObject != null)
                 aimDirection = GameManager.Instance.PlayerObject.transform.forward;
@@ -2638,7 +2650,8 @@ namespace DaggerfallWorkshop.Game.MagicAndEffects
                 (int)spell.Settings.ElementType,
                 (int)spell.Settings.TargetType,
                 aimDirection.normalized,
-                castSoundID);
+                castSoundID,
+                cameraHeightOffset);
         }
 
         #endregion  

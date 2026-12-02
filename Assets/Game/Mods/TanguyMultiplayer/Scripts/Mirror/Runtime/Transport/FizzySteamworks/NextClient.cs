@@ -114,6 +114,7 @@ namespace Mirror.FizzySteam
 
     private void OnConnectionStatusChanged(SteamNetConnectionStatusChangedCallback_t param)
     {
+      if (param.m_hConn != HostConnection) return;
       ulong clientSteamID = param.m_info.m_identityRemote.GetSteamID64();
       if (param.m_info.m_eState == ESteamNetworkingConnectionState.k_ESteamNetworkingConnectionState_Connected)
       {

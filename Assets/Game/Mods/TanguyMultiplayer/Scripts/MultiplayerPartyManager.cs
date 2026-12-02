@@ -139,7 +139,11 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
 
     // These messages are independent of the player prefab and are routed via
     // Mirror's already-established party extension lifecycle (including headless).
-    public struct PartyRestStartRequest : NetworkMessage { public uint requestId; }
+    public struct PartyRestStartRequest : NetworkMessage
+    {
+        public uint requestId;
+        public bool sheltered; // Optional local compatibility context, not a recovery override.
+    }
     public struct PartyRestStartReply : NetworkMessage
     {
         public uint requestId;
@@ -160,6 +164,8 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         public uint initiatorId;
         public int completedHours;
         public bool ended;
+        public bool clockAdvances; // Set on the zero-hour start notice.
+        public bool sheltered; // Set on the zero-hour start notice.
     }
     public struct PartyRestAdvanceLeaderClock : NetworkMessage
     {
@@ -329,6 +335,14 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
     uint remoteRestInitiatorId;
     int localRestHoursSent;
     int remoteRestLastCompletedHour;
+    ulong remoteRestPartyId;
+    DaggerfallWorkshop.Game.Entity.PlayerEntity remoteRestPlayer;
+    bool remoteRestClockAdvances;
+    bool remoteRestAwaitingClock;
+    bool remoteRestClockRequested;
+    int remoteRestReleaseFrame = -1;
+    float remoteRestClockDeadline;
+    float remoteRestLastProgressTime;
     ulong leaderRestLastSession;
     int leaderRestLastHour;
 
@@ -345,6 +359,35 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
     float nextSnapshotHeartbeatTime;
 
     public static event Action PartyStateChanged;
+
+    // Optional compatibility providers can report shelter for the initiator's
+    // actual rest action. Only start-time eligible recipients receive it.
+    // Neither the party manager nor the server needs to know which mod supplied it.
+    public static event Func<bool> QuerySharedRestShelter;
+    public static event Action<bool> SharedRestShelterChanged;
+
+    static bool GetLocalRestShelter()
+    {
+        var providers = QuerySharedRestShelter;
+        if (providers == null) return false;
+        foreach (Func<bool> provider in providers.GetInvocationList())
+        {
+            try { if (provider()) return true; }
+            catch (Exception error) { Debug.LogWarning("[PartyRest] Shelter provider failed: " + error.Message); }
+        }
+        return false;
+    }
+
+    static void NotifySharedRestShelter(bool sheltered)
+    {
+        var handlers = SharedRestShelterChanged;
+        if (handlers == null) return;
+        foreach (Action<bool> handler in handlers.GetInvocationList())
+        {
+            try { handler(sheltered); }
+            catch (Exception error) { Debug.LogWarning("[PartyRest] Shelter listener failed: " + error.Message); }
+        }
+    }
 
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     static void Install()
@@ -372,6 +415,7 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         global::Mirror.NetworkManager.SessionStopped += HandleSessionStopped;
         DaggerfallTravelPopUp.OnPreFastTravel += HandlePreVanillaTravel;
         DaggerfallTravelPopUp.OnPostFastTravel += HandlePostVanillaTravel;
+        SaveLoadManager.OnStartLoad += HandleRemoteRestStartLoad;
 
         if (NetworkClient.active)
             RegisterClientHandlers();
@@ -389,6 +433,8 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         global::Mirror.NetworkManager.SessionStopped -= HandleSessionStopped;
         DaggerfallTravelPopUp.OnPreFastTravel -= HandlePreVanillaTravel;
         DaggerfallTravelPopUp.OnPostFastTravel -= HandlePostVanillaTravel;
+        SaveLoadManager.OnStartLoad -= HandleRemoteRestStartLoad;
+        ClearRemoteRest();
         instance = null;
     }
 
@@ -434,7 +480,16 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
             pendingAcceptedTravel = null;
             DaggerfallUI.AddHUDText("The accepted party-travel invitation expired.", 4f);
         }
+        UpdateRemoteRest();
         DrainClientUiQueues();
+    }
+
+    void LateUpdate()
+    {
+        // Allow at least one full Update pass (including the magic-round broker)
+        // after the final clock sample, regardless of network/update ordering.
+        if (remoteRestReleaseFrame >= 0 && Time.frameCount > remoteRestReleaseFrame)
+            ClearRemoteRest();
     }
 
     void RegisterServerHandlers()
@@ -487,7 +542,8 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         nextRestSessionId = 1UL;
         pendingRestStart = null;
         pendingRestRequestId = 0U;
-        localRestSessionId = remoteRestSessionId = leaderRestLastSession = 0UL;
+        ClearRemoteRest();
+        localRestSessionId = leaderRestLastSession = 0UL;
         localRestWithoutLeader = false;
         localRestHoursSent = remoteRestLastCompletedHour = leaderRestLastHour = 0;
         activeLocalTravelRequestId = 0U;
@@ -717,6 +773,11 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
 
     void HandlePreVanillaTravel(DaggerfallTravelPopUp popup)
     {
+        // A recipient who actually fast travels stops resting. Preserve the
+        // existing restriction on starting a simultaneous party travel offer.
+        bool wasRemoteResting = remoteRestSessionId != 0UL;
+        if (remoteRestPlayer != null)
+            ClearRemoteRest();
         activeLocalTravelRequestId = 0U;
         activeLocalTravelStartClock = 0UL;
         activeLocalTravelMinutes = 0;
@@ -737,7 +798,7 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         // A party rule update may arrive after the player opened the map. Do not
         // silently suppress the travel request based on a stale client snapshot.
         // The server checks live party membership and Travel Together permission.
-        if (selfId == 0U || localRestSessionId != 0UL || remoteRestSessionId != 0UL)
+        if (selfId == 0U || localRestSessionId != 0UL || wasRemoteResting)
         {
             Debug.Log("[PartyTravelTogether] Initiator start skipped: netId=" + selfId +
                 " localRest=" + localRestSessionId + " remoteRest=" + remoteRestSessionId);
@@ -1500,7 +1561,11 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         instance.pendingRestRequestId = instance.localRestRequestSerial;
         instance.pendingRestStart = begin;
         instance.pendingRestRequestedAt = Time.unscaledTime;
-        NetworkClient.Send(new PartyRestStartRequest { requestId = instance.pendingRestRequestId });
+        NetworkClient.Send(new PartyRestStartRequest
+        {
+            requestId = instance.pendingRestRequestId,
+            sheltered = GetLocalRestShelter(),
+        });
     }
 
     /// <summary>Called by the vanilla rest window after it actually applies a full hour
@@ -1523,7 +1588,13 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
     {
         if (instance == null) return;
         if (instance.localRestSessionId != 0UL && NetworkClient.isConnected && NetworkClient.ready)
+        {
+            // Publish the initiator's last clock change before the end notice.
+            // No extra time is added: the existing time authority rules still apply.
+            if (!instance.localRestWithoutLeader)
+                TimeCatcher.NotifyLocalRestHourCompleted();
             NetworkClient.Send(new PartyRestStopRequest { sessionId = instance.localRestSessionId });
+        }
         if (instance.localRestWithoutLeader)
             TimeCatcher.RefreshLeaderTimeAfterRestWithoutLeader();
         instance.localRestSessionId = 0UL;
@@ -1681,6 +1752,21 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         }
         session.leaderPresentAtStart = session.recipients.Contains(session.leaderAtStart);
         serverRestSessions.Add(party.id, session);
+        // Enrol recipients before the initiator receives permission to start.
+        // Zero hours is a start notice, not a vitals recovery tick.
+        foreach (uint id in session.recipients)
+        {
+            ServerMember recipient = serverMembers[id];
+            recipient.connection.Send(new PartyRestHourNotice
+            {
+                sessionId = session.id,
+                initiatorId = requesterId,
+                completedHours = 0,
+                sheltered = request.sheltered,
+                clockAdvances = !session.leaderControlsTime ||
+                    session.leaderAtStart == requesterId || session.leaderPresentAtStart,
+            });
+        }
         // The start reply precedes the first completed hour; the initiator's own
         // recovery still occurs in vanilla DaggerfallRestWindow.TickVitals().
         connection.Send(new PartyRestStartReply
@@ -1772,40 +1858,145 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         foreach (ulong partyId in serverRestSessions.Keys.ToArray())
         {
             ServerRestSession session = serverRestSessions[partyId];
-            if (now - session.lastProgressTime > 35f)
+            PlayerMultiplayer initiator = GetServerPlayer(session.initiator);
+            if (now - session.lastProgressTime > 35f || initiator == null ||
+                initiator.LifeState != PlayerMultiplayer.MultiplayerLifeState.Alive)
                 EndServerRestSession(partyId);
         }
     }
 
-    void ApplyClientRestHour(PartyRestHourNotice message)
+    // The remote contribution is independent of the vanilla rest window's flag.
+    void ClearRemoteRest()
     {
-        if (message.ended)
+        if (remoteRestPlayer != null)
         {
-            if (remoteRestSessionId == message.sessionId)
-            {
-                remoteRestSessionId = 0UL;
-                remoteRestInitiatorId = 0U;
-                remoteRestLastCompletedHour = 0;
-            }
+            remoteRestPlayer.MultiplayerSharedResting = false;
+            // Same cleanup path as resting, including delayed final clock processing.
+            NotifySharedRestShelter(false);
+            Debug.Log("[PartyRest] Shared resting status cleared.");
+        }
+        remoteRestPlayer = null;
+        remoteRestSessionId = 0UL;
+        remoteRestInitiatorId = 0U;
+        remoteRestPartyId = 0UL;
+        remoteRestLastCompletedHour = 0;
+        remoteRestClockAdvances = remoteRestAwaitingClock = remoteRestClockRequested = false;
+        remoteRestReleaseFrame = -1;
+        remoteRestClockDeadline = remoteRestLastProgressTime = 0f;
+    }
+
+    void HandleRemoteRestStartLoad(SaveData_v1 saveData)
+    {
+        ClearRemoteRest();
+    }
+
+    bool CanReceiveRemoteRest()
+    {
+        if (!NetworkClient.isConnected || !NetworkClient.ready ||
+            GameManager.Instance == null || GameManager.Instance.PlayerEntity == null ||
+            GameManager.Instance.PlayerDeath == null || GameManager.Instance.PlayerDeath.DeathInProgress ||
+            (SaveLoadManager.Instance != null && SaveLoadManager.Instance.LoadInProgress))
+            return false;
+        var local = PlayerMultiplayer.GetLocalPlayer();
+        return local != null && local.LifeState == PlayerMultiplayer.MultiplayerLifeState.Alive &&
+            GameManager.Instance.PlayerEntity.CurrentHealth > 0;
+    }
+
+    bool RemoteRestPartyStillValid()
+    {
+        PartyClientState self, initiator;
+        return remoteRestPartyId != 0UL &&
+            TryGetClientState(GetLocalNetId(), out self) && self != null &&
+            self.PartyId == remoteRestPartyId && self.RestTogether &&
+            TryGetClientState(remoteRestInitiatorId, out initiator) && initiator != null &&
+            initiator.PartyId == remoteRestPartyId;
+    }
+
+    void UpdateRemoteRest()
+    {
+        if (remoteRestPlayer == null) return;
+        if (!CanReceiveRemoteRest() || GameManager.Instance.PlayerEntity != remoteRestPlayer ||
+            !RemoteRestPartyStillValid() ||
+            (remoteRestSessionId != 0UL && Time.unscaledTime - remoteRestLastProgressTime > 45f))
+        {
+            ClearRemoteRest();
             return;
         }
-        if (message.sessionId == 0UL || message.completedHours < 1 || message.completedHours > 99 ||
-            localRestSessionId != 0UL) return;
-        if (remoteRestSessionId != message.sessionId)
+        if (!remoteRestAwaitingClock) return;
+        if (Time.unscaledTime >= remoteRestClockDeadline)
         {
-            remoteRestSessionId = message.sessionId;
-            remoteRestInitiatorId = message.initiatorId;
-            remoteRestLastCompletedHour = 0;
+            Debug.LogWarning("[PartyRest] Final clock reply timed out; releasing resting status.");
+            remoteRestAwaitingClock = false;
+            remoteRestReleaseFrame = Time.frameCount;
         }
-        if (message.initiatorId != remoteRestInitiatorId ||
-            message.completedHours <= remoteRestLastCompletedHour) return;
-        // Apply once per completed hour, and only to a living local recipient.
-        if (GameManager.Instance == null || GameManager.Instance.PlayerEntity == null ||
-            GameManager.Instance.PlayerDeath == null || GameManager.Instance.PlayerDeath.DeathInProgress ||
-            (SaveLoadManager.Instance != null && SaveLoadManager.Instance.LoadInProgress)) return;
-        DaggerfallWorkshop.Game.Entity.PlayerEntity player = GameManager.Instance.PlayerEntity;
-        if (player.CurrentHealth <= 0) return;
+        else if (!remoteRestClockRequested)
+        {
+            // Set before sending in case a listen-host handles the reply immediately.
+            remoteRestClockRequested = true;
+            if (!TimeCatcher.RequestRemoteRestFinalClock())
+                remoteRestClockRequested = false;
+        }
+    }
+
+    public static void NotifyRemoteRestFinalClockApplied()
+    {
+        if (instance == null || !instance.remoteRestAwaitingClock ||
+            !instance.remoteRestClockRequested) return;
+        instance.remoteRestAwaitingClock = false;
+        instance.remoteRestReleaseFrame = Time.frameCount;
+    }
+
+    void ApplyClientRestHour(PartyRestHourNotice message)
+    {
+        if (message.sessionId == 0UL || message.initiatorId == 0U) return;
+        if (message.ended)
+        {
+            if (remoteRestSessionId != message.sessionId ||
+                remoteRestInitiatorId != message.initiatorId) return;
+            // Release the session lock immediately, but retain the status for
+            // the last clock update and its pending magic rounds.
+            remoteRestSessionId = 0UL;
+            if (remoteRestClockAdvances && !IsLocalPartyLeader())
+            {
+                remoteRestAwaitingClock = true;
+                remoteRestClockDeadline = Time.unscaledTime + 8f;
+            }
+            else
+                remoteRestReleaseFrame = Time.frameCount;
+            return;
+        }
+        if (message.completedHours < 0 || message.completedHours > 99 ||
+            localRestSessionId != 0UL || !CanReceiveRemoteRest()) return;
+        if (message.completedHours == 0)
+        {
+            if (remoteRestSessionId == message.sessionId) return;
+            ClearRemoteRest();
+            remoteRestPartyId = GetLocalPartyId();
+            remoteRestInitiatorId = message.initiatorId;
+            if (!RemoteRestPartyStillValid())
+            {
+                ClearRemoteRest();
+                return;
+            }
+            remoteRestSessionId = message.sessionId;
+            remoteRestClockAdvances = message.clockAdvances;
+            remoteRestLastProgressTime = Time.unscaledTime;
+            remoteRestPlayer = GameManager.Instance.PlayerEntity;
+            remoteRestPlayer.MultiplayerSharedResting = true;
+            NotifySharedRestShelter(message.sheltered);
+            Debug.Log("[PartyRest] Shared resting status set. session=" + message.sessionId);
+            return;
+        }
+        // A completed-hour notice must not re-enrol a recipient after death,
+        // save loading, fast travel, or a party change.
+        if (remoteRestSessionId != message.sessionId ||
+            remoteRestInitiatorId != message.initiatorId ||
+            message.completedHours <= remoteRestLastCompletedHour ||
+            remoteRestPlayer != GameManager.Instance.PlayerEntity ||
+            !RemoteRestPartyStillValid()) return;
+        DaggerfallWorkshop.Game.Entity.PlayerEntity player = remoteRestPlayer;
         remoteRestLastCompletedHour = message.completedHours;
+        remoteRestLastProgressTime = Time.unscaledTime;
         player.CurrentHealth += DaggerfallWorkshop.Game.Formulas.FormulaHelper.CalculateHealthRecoveryRate(player);
         player.CurrentFatigue += DaggerfallWorkshop.Game.Formulas.FormulaHelper.CalculateFatigueRecoveryRate(player.MaxFatigue);
         player.CurrentMagicka += DaggerfallWorkshop.Game.Formulas.FormulaHelper.CalculateSpellPointRecoveryRate(player);
@@ -2438,6 +2629,8 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
             leaderNetId = member.netId,
             questMode = OptionsMultiplayer.DefaultQuestSyncMode,
             leaderControlsTime = OptionsMultiplayer.timeHost,
+            restTogether = OptionsMultiplayer.DefaultRestTogether,
+            travelTogether = OptionsMultiplayer.DefaultTravelTogether,
         };
         party.members.Add(member.netId);
         serverParties[id] = party;
@@ -2917,6 +3110,8 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
             clientStates[netId] = state;
         }
 
+        if (remoteRestPlayer != null && !RemoteRestPartyStillValid())
+            ClearRemoteRest();
         RaisePartyStateChanged();
     }
 

@@ -60,6 +60,8 @@ public class OptionsMultiplayer : MonoBehaviour
     const string RestTogetherRadiusPref = "DFUCoop.Host.RestTogetherRadiusMeters";
 
     static QuestSyncMode defaultQuestSyncMode = QuestSyncMode.Full;
+    public static bool DefaultRestTogether { get; private set; } = true;
+    public static bool DefaultTravelTogether { get; private set; }
     public static QuestSyncMode DefaultQuestSyncMode { get { return defaultQuestSyncMode; } }
     public static QuestSyncMode questSyncMode
     {
@@ -244,6 +246,8 @@ public class OptionsMultiplayer : MonoBehaviour
         // In-memory server policy only: do not save it into playable-client prefs.
         config.Validate();
         timeHost = config.partyDefaults.leaderControlsTime;
+        DefaultRestTogether = config.partyDefaults.restTogether;
+        DefaultTravelTogether = config.partyDefaults.travelTogether;
         defaultQuestSyncMode = config.partyDefaults.questSync == "off" ? QuestSyncMode.Off :
             config.partyDefaults.questSync == "share-only" ? QuestSyncMode.SharedOnly : QuestSyncMode.Full;
         displayName = config.multiplayer.displayNames;

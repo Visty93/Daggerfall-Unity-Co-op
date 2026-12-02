@@ -6,6 +6,7 @@ using kcp2k;
 using DaggerfallWorkshop;
 using DaggerfallWorkshop.Game;
 using DaggerfallWorkshop.Game.Utility;
+using DaggerfallWorkshop.Game.Utility.ModSupport;
 
 // Installed by MultiplayerManager only when explicitly launched with -dfu-server.
 // This first server mode retains DFU's scene data services, but never loads a save,
@@ -88,31 +89,46 @@ public sealed class DedicatedServerBootstrap : MonoBehaviour
             yield break;
         }
 
+        bool configured = false;
+        bool steamTransport = false;
+        string modPolicyDirectory = null;
+        ushort port = 0;
         try
         {
             // Initialize the normal Start-state services without firing new-game or
             // load-save events for a fictional host character.
             string configPath;
             var options = DfuDedicatedServerOptions.Current;
+            var modManager = ModManager.Instance;
+            if (modManager != null && modManager.DedicatedModStartupError != null)
+                throw new InvalidOperationException(modManager.DedicatedModStartupError);
             DedicatedServerConfig config = DedicatedServerConfig.Load(options, out configPath);
             config.ApplyGameplayOptions();
 
             // The policy lives next to DedicatedServer.json, never in DFU's Mods.json.
             // Export metadata and install pre-player admission before StartServer().
-            string modPolicyDirectory = System.IO.Path.GetDirectoryName(configPath);
+            modPolicyDirectory = System.IO.Path.GetDirectoryName(configPath);
             var modAuthenticator = ModCompatibilityAuthenticator.Install(manager);
             modAuthenticator.UseServerPolicyDirectory(modPolicyDirectory);
-            ModCompatibilityPolicy.ExportServerInventory(modPolicyDirectory);
+            var browser = GetComponent<CoopServerBrowser>();
+            browser.Configure(modPolicyDirectory);
+            if (modManager == null || !modManager.DedicatedInventoryExported)
+                ModCompatibilityPolicy.ExportServerInventory(modPolicyDirectory);
             Debug.Log("[DFUDedicated] Configuration: " + configPath + " dungeonSize=" + config.world.dungeonSize +
                 " defaultLeaderControlsTime=" + config.partyDefaults.leaderControlsTime + " defaultQuestSync=" + config.partyDefaults.questSync);
-            StateManager stateManager = game.StateManager;
             ParkLocalPlayer(game);
-            if (!coordinator.PrepareDirectIPTransport())
-                throw new InvalidOperationException("Could not select the existing KCP transport.");
-            KcpTransport kcp = Transport.activeTransport as KcpTransport;
-            if (kcp == null)
-                throw new InvalidOperationException("Dedicated startup requires KcpTransport.");
-            kcp.Port = (ushort)(options.Port != 0 ? options.Port : config.network.port);
+            steamTransport = browser.Settings.transport == "Steam";
+            port = (ushort)(options.Port != 0 ? options.Port : config.network.port);
+            if (steamTransport) browser.BeginGameServer(port);
+            if (steamTransport)
+            {
+                if (!coordinator.PrepareSteamTransport()) throw new InvalidOperationException("Steam transport unavailable.");
+            }
+            else
+            {
+                if (!coordinator.PrepareDirectIPTransport()) throw new InvalidOperationException("KCP transport unavailable.");
+                ((KcpTransport)Transport.activeTransport).Port = port;
+            }
             manager.maxConnections = options.MaxPlayers != 0 ? options.MaxPlayers : config.network.maxPlayers;
             if (manager.playerPrefab == null)
                 throw new InvalidOperationException("NetworkManager has no player prefab.");
@@ -120,15 +136,27 @@ public sealed class DedicatedServerBootstrap : MonoBehaviour
             if (!string.IsNullOrEmpty(manager.onlineScene))
                 throw new InvalidOperationException("Dedicated startup expects the existing empty NetworkManager Online Scene setting.");
 
+            configured = true;
+        }
+        catch (Exception e) { Fail(e.ToString()); }
+        if (!configured) yield break;
+        if (steamTransport)
+        {
+            float deadline = Time.realtimeSinceStartup + 45;
+            while (!Steamworks.SteamGameServer.BLoggedOn() && Time.realtimeSinceStartup < deadline) yield return null;
+            if (!Steamworks.SteamGameServer.BLoggedOn()) { Fail("Steam game-server logon timed out. Check the Steam runtime, network and App ID."); yield break; }
+        }
+        try
+        {
             game.PauseGame(false);
             manager.StartServer();
-            if (!NetworkServer.active || !kcp.ServerActive() || NetworkClient.active || NetworkServer.localConnection != null)
-                throw new InvalidOperationException("KCP did not enter server-only mode.");
+            if (!NetworkServer.active || !Transport.activeTransport.ServerActive() || NetworkClient.active || NetworkServer.localConnection != null)
+                throw new InvalidOperationException("Transport did not enter server-only mode.");
             Ready = true;
             try { gameObject.AddComponent<DedicatedServerAdmin>().Initialize(modPolicyDirectory); }
             catch (Exception adminError) { Debug.LogWarning("[DFUAdmin] Administration unavailable: " + adminError.Message); }
-            Debug.Log("[DFUDedicated] READY: KCP UDP port=" + kcp.Port + " maxPlayers=" + manager.maxConnections +
-                " localClient=false. Connect using the existing Direct IP client option. Party time follows each party's selected mode; weather follows its leader.");
+            Debug.Log("[DFUDedicated] READY: " + (steamTransport ? "Steam ID=" + Steamworks.SteamGameServer.GetSteamID() : "KCP UDP port=" + port) + " maxPlayers=" + manager.maxConnections +
+                " localClient=false. Party time follows each party's selected mode; weather follows its leader.");
         }
         catch (Exception e)
         {

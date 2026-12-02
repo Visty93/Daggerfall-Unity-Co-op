@@ -36,6 +36,7 @@ public class MultiplayerManager : MonoBehaviour
     ConnectionMode selectedMode = ConnectionMode.Steam;
     ConnectionMode activeMode = ConnectionMode.Steam;
     bool wasNetworkActive;
+    CoopServerBrowser browser;
 
     // Custom Direct-IP panel state. The stock Mirror NetworkManagerHUD is kept disabled
     // because it exposes a Server Only button that this co-op mod does not support.
@@ -84,6 +85,9 @@ public class MultiplayerManager : MonoBehaviour
             if (!DfuDedicatedServerOptions.Requested)
                 modAuthenticator.UseListenHostPolicy();
         }
+
+        browser = GetComponent<CoopServerBrowser>();
+        if (browser == null) browser = gameObject.AddComponent<CoopServerBrowser>();
 
         // Never expose Mirror's stock NetworkManagerHUD. It includes a Server Only
         // button, while this mod supports player-hosted Host/Client sessions only.
@@ -254,7 +258,7 @@ public class MultiplayerManager : MonoBehaviour
                 return false;
             }
 
-            if (!SteamManager.Initialized)
+            if (!(DfuDedicatedServerOptions.Requested ? DfuSteamGameServer.Initialized : SteamManager.Initialized))
             {
                 error = "Steam is not initialized.";
                 return false;
@@ -337,6 +341,7 @@ public class MultiplayerManager : MonoBehaviour
 
     void OnGUI()
     {
+        if (browser != null && browser.Visible) return;
         if (!directHudVisible || selectedMode != ConnectionMode.DirectIP)
             return;
 
@@ -369,13 +374,14 @@ public class MultiplayerManager : MonoBehaviour
             return;
         }
 
-        if (GUILayout.Button("Host"))
+        if (browser != null)
+            browser.DrawLanVisibilityOption();
+
+        if (GUILayout.Button("Host (Direct IP)"))
         {
-            if (PrepareDirectIPTransport())
+            if (browser != null && PrepareDirectIPTransport())
             {
-                activeMode = ConnectionMode.DirectIP;
-                manager.StartHost();
-                directHudVisible = false;
+                browser.StartPlayerHost();
             }
         }
 

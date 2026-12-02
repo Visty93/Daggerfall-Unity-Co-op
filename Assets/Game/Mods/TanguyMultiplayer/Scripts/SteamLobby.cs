@@ -1,4 +1,4 @@
-﻿using UnityEngine;
+using UnityEngine;
 using Mirror;
 using Steamworks;
 
@@ -11,7 +11,7 @@ public class SteamLobby : MonoBehaviour
     NetworkManager manager;
     MultiplayerManager connectionManager;
 
-    protected Callback<LobbyCreated_t> lobbyCreated;
+    CallResult<LobbyCreated_t> lobbyCreated;
     protected Callback<GameLobbyJoinRequested_t> gameLobbyJoinRequested;
     protected Callback<LobbyEnter_t> lobbyEntered;
 
@@ -20,6 +20,13 @@ public class SteamLobby : MonoBehaviour
     CSteamID currentLobbyId;
     bool hasCurrentLobby;
     bool callbacksInitialized;
+    bool creating;
+    float pendingSince;
+    bool hadClient;
+    CSteamID pendingJoin;
+    string pendingJoinPassword = "";
+    public bool IsBusy { get { return creating || pendingJoin.m_SteamID != 0; } }
+    public CSteamID CurrentLobbyId { get { return currentLobbyId; } }
 
     void Awake()
     {
@@ -48,7 +55,7 @@ public class SteamLobby : MonoBehaviour
         if (!SteamManager.Initialized)
             return false;
 
-        lobbyCreated = Callback<LobbyCreated_t>.Create(OnLobbyCreated);
+        lobbyCreated = CallResult<LobbyCreated_t>.Create(OnLobbyCreated);
         gameLobbyJoinRequested = Callback<GameLobbyJoinRequested_t>.Create(OnGameLobbyJoinRequested);
         lobbyEntered = Callback<LobbyEnter_t>.Create(OnLobbyEntered);
         callbacksInitialized = true;
@@ -88,14 +95,26 @@ public class SteamLobby : MonoBehaviour
             return;
         }
 
-        SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeFriendsOnly, manager.maxConnections);
+        if (creating || NetworkServer.active || NetworkClient.active) return;
+        creating = true;
+        // Only this request starts a Steam player host. KCP uses a separate advertising lobby.
+        var request = SteamMatchmaking.CreateLobby(ELobbyType.k_ELobbyTypeFriendsOnly, manager.maxConnections);
+        if (request == SteamAPICall_t.Invalid)
+        {
+            creating = false;
+            DaggerfallWorkshop.Game.DaggerfallUI.MessageBox("Steam could not create the host lobby.");
+            return;
+        }
+        lobbyCreated.Set(request);
     }
 
-    void OnLobbyCreated(LobbyCreated_t callback)
+    void OnLobbyCreated(LobbyCreated_t callback, bool failed)
     {
-        if (callback.m_eResult != EResult.k_EResultOK)
+        creating = false;
+        if (failed || callback.m_eResult != EResult.k_EResultOK)
         {
             Debug.LogWarning("[SteamLobby] Lobby creation failed: " + callback.m_eResult);
+            DaggerfallWorkshop.Game.DaggerfallUI.MessageBox("Steam lobby creation failed: " + callback.m_eResult);
             return;
         }
 
@@ -107,18 +126,59 @@ public class SteamLobby : MonoBehaviour
 
         manager.StartHost();
         SteamMatchmaking.SetLobbyData(currentLobbyId, hostAdressKey, SteamUser.GetSteamID().ToString());
+        var browser = GetComponent<CoopServerBrowser>();
+        if (browser != null) browser.PublishNow();
     }
 
     void OnGameLobbyJoinRequested(GameLobbyJoinRequested_t callback)
     {
-        if (!PrepareSteam("join an invited lobby"))
+        if (!JoinApproved(callback.m_steamIDLobby))
+        {
+            if (!IsBusy)
+                DaggerfallWorkshop.Game.DaggerfallUI.MessageBox(
+                    NetworkServer.active || NetworkClient.active
+                        ? "Disconnect before joining another Steam game."
+                        : "Could not join the Steam lobby.");
             return;
+        }
 
-        SteamMatchmaking.JoinLobby(callback.m_steamIDLobby);
+        var browser = GetComponent<CoopServerBrowser>();
+        if (browser != null && browser.Visible) browser.Close();
+    }
+
+    public bool JoinApproved(CSteamID id, string password = "")
+    {
+        if (!id.IsValid() || !id.IsLobby() || IsBusy || NetworkServer.active || NetworkClient.active ||
+            !PrepareSteam("join a lobby") || manager == null)
+            return false;
+
+        LeaveCurrentLobby();
+        if (SteamMatchmaking.JoinLobby(id) == SteamAPICall_t.Invalid) return false;
+
+        pendingJoin = id;
+        pendingJoinPassword = password;
+        pendingSince = Time.unscaledTime;
+        return true;
     }
 
     void OnLobbyEntered(LobbyEnter_t callback)
     {
+        if (NetworkServer.active || creating) return;
+        if (pendingJoin.m_SteamID == 0 || pendingJoin.m_SteamID != callback.m_ulSteamIDLobby)
+        {
+            if (!hasCurrentLobby || currentLobbyId.m_SteamID != callback.m_ulSteamIDLobby)
+                SteamMatchmaking.LeaveLobby(new CSteamID(callback.m_ulSteamIDLobby));
+            return;
+        }
+        pendingJoin = new CSteamID(0);
+        string password = pendingJoinPassword;
+        pendingJoinPassword = "";
+        if (callback.m_EChatRoomEnterResponse != (uint)EChatRoomEnterResponse.k_EChatRoomEnterResponseSuccess)
+        {
+            Debug.LogWarning("[SteamLobby] Lobby join failed: " + callback.m_EChatRoomEnterResponse);
+            DaggerfallWorkshop.Game.DaggerfallUI.MessageBox("Steam lobby is unavailable or full.");
+            return;
+        }
         currentLobbyId = new CSteamID(callback.m_ulSteamIDLobby);
         hasCurrentLobby = true;
 
@@ -131,18 +191,45 @@ public class SteamLobby : MonoBehaviour
             return;
 
         string hostAddress = SteamMatchmaking.GetLobbyData(currentLobbyId, hostAdressKey);
-        if (string.IsNullOrEmpty(hostAddress))
+        ulong numericHost;
+        if (!ulong.TryParse(hostAddress, out numericHost) || numericHost == 0 ||
+            hostAddress == SteamUser.GetSteamID().ToString() ||
+            hostAddress != SteamMatchmaking.GetLobbyOwner(currentLobbyId).ToString())
         {
-            Debug.LogWarning("[SteamLobby] Lobby did not provide a host Steam ID.");
+            Debug.LogWarning("[SteamLobby] Lobby did not provide a valid remote host Steam ID.");
+            LeaveCurrentLobby();
+            DaggerfallWorkshop.Game.DaggerfallUI.MessageBox("Steam lobby has no valid host address.");
             return;
         }
 
         manager.networkAddress = hostAddress;
+        if (manager.authenticator is ModCompatibilityAuthenticator authenticator)
+            authenticator.JoinPassword = password;
         manager.StartClient();
+    }
+
+    void Update()
+    {
+        if (pendingJoin.m_SteamID != 0 && Time.unscaledTime - pendingSince > 20)
+        {
+            LeaveCurrentLobby();
+            DaggerfallWorkshop.Game.DaggerfallUI.MessageBox("Steam lobby join timed out. Please try again.");
+        }
+        if (hadClient && !NetworkClient.active && !NetworkServer.active) LeaveCurrentLobby();
+        hadClient = NetworkClient.active;
+    }
+
+    void OnDestroy()
+    {
+        lobbyCreated?.Dispose();
+        gameLobbyJoinRequested?.Dispose();
+        lobbyEntered?.Dispose();
     }
 
     public void LeaveCurrentLobby()
     {
+        pendingJoin = new CSteamID(0);
+        pendingJoinPassword = "";
         if (!hasCurrentLobby || !SteamManager.Initialized)
             return;
 

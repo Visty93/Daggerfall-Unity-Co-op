@@ -147,8 +147,12 @@ namespace DaggerfallWorkshop.Game.Entity
         public bool NoTargetMode { get { return noTargetMode; } set { noTargetMode = value; } }
         public bool PreventEnemySpawns { get { return preventEnemySpawns; } set { preventEnemySpawns = value; } }
         public bool PreventNormalizingReputations { get { return preventNormalizingReputations; } set { preventNormalizingReputations = value; } }
-        public bool IsResting { get { return isResting; } set { isResting = value; } }
-        public bool IsLoitering { get; set; }
+        // Separate local UI rest from the multiplayer contribution. Vanilla OnPop
+        // can clear its own flag without ending a remote party rest session.
+        internal bool MultiplayerSharedResting { get; set; }
+        public bool IsResting { get { return isResting || MultiplayerSharedResting; } set { isResting = value; } }
+        bool isLoitering;
+        public bool IsLoitering { get { return isLoitering && !MultiplayerSharedResting; } set { isLoitering = value; } }
         public DaggerfallRestWindow.RestModes CurrentRestMode { get; set; }
         public Races Race { get { return (Races)RaceTemplate.ID; } }
         public RaceTemplate RaceTemplate { get { return GetLiveRaceTemplate(); } }
@@ -429,7 +433,7 @@ namespace DaggerfallWorkshop.Game.Entity
                         TallySkill(DFCareer.Skills.Swimming, 1);
                     }
 
-                    if (!isResting)
+                    if (!IsResting)
                         DecreaseFatigue(amount);
 
                     // Make magically-created items that have expired disappear
@@ -617,6 +621,8 @@ namespace DaggerfallWorkshop.Game.Entity
                 // Spawns when player is inside a dungeon
                 if (GameManager.Instance.PlayerEnterExit.IsPlayerInsideDungeon)
                 {
+                    // Keep dungeon rest encounter rolls on the actual rest window,
+                    // rather than adding another roll for every passive recipient.
                     if (isResting)
                     {
                         if (FormulaHelper.RollRandomSpawn_Dungeon() == 0)

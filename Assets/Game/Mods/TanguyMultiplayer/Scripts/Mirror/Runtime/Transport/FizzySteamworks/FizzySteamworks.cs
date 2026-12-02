@@ -33,7 +33,7 @@ namespace Mirror.FizzySteam
 
     private void Awake()
     {
-      if (DfuDedicatedServerOptions.Requested) { enabled = false; return; }
+      if (DfuDedicatedServerOptions.Requested) return;
       const string fileName = "steam_appid.txt";
       if (File.Exists(fileName))
       {
@@ -110,7 +110,10 @@ namespace Mirror.FizzySteam
 
       if (!ClientActive() || client.Error)
       {
-        if (UseNextGenSteamNetworking)
+        CSteamID target;
+        ulong number;
+        bool dedicatedPeer = ulong.TryParse(address, out number) && (target = new CSteamID(number)).BGameServerAccount();
+        if (UseNextGenSteamNetworking || dedicatedPeer)
         {
           Debug.Log($"Starting client [SteamSockets], target address {address}.");
           client = NextClient.CreateClient(this, address);
@@ -156,13 +159,13 @@ namespace Mirror.FizzySteam
     public override bool ServerActive() => server != null;
     public override void ServerStart()
     {
-      if (!SteamManager.Initialized)
+      if (!Available())
       {
         Debug.LogError("SteamWorks not initialized. Server could not be started.");
         return;
       }
 
-      FetchSteamID();
+      if (!DfuDedicatedServerOptions.Requested) FetchSteamID();
 
       if (ClientActive())
       {
@@ -172,7 +175,7 @@ namespace Mirror.FizzySteam
 
       if (!ServerActive())
       {
-        if (UseNextGenSteamNetworking)
+        if (UseNextGenSteamNetworking || DfuDedicatedServerOptions.Requested)
         {
           Debug.Log($"Starting server [SteamSockets].");
           server = NextServer.CreateServer(this, NetworkManager.singleton.maxConnections);
@@ -195,7 +198,7 @@ namespace Mirror.FizzySteam
       var steamBuilder = new UriBuilder
       {
         Scheme = STEAM_SCHEME,
-        Host = SteamUser.GetSteamID().m_SteamID.ToString()
+        Host = (DfuDedicatedServerOptions.Requested ? SteamGameServer.GetSteamID() : SteamUser.GetSteamID()).ToString()
       };
 
       return steamBuilder.Uri;
@@ -245,7 +248,7 @@ namespace Mirror.FizzySteam
 
     public override int GetMaxPacketSize(int channelId)
     {
-      if (UseNextGenSteamNetworking)
+      if (UseNextGenSteamNetworking || client is NextClient || DfuDedicatedServerOptions.Requested)
       {
         return Constants.k_cbMaxSteamNetworkingSocketsMessageSizeSend;
       }
@@ -275,7 +278,7 @@ namespace Mirror.FizzySteam
     {
       try
       {
-        return SteamManager.Initialized;
+        return DfuDedicatedServerOptions.Requested ? DfuSteamGameServer.Initialized : SteamManager.Initialized;
       }
       catch
       {

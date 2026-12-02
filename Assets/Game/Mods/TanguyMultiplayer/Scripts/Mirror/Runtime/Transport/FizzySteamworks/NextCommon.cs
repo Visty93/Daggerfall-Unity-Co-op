@@ -18,7 +18,9 @@ public abstract class NextCommon
     GCHandle pinnedArray = GCHandle.Alloc(data, GCHandleType.Pinned);
     IntPtr pData = pinnedArray.AddrOfPinnedObject();
     int sendFlag = channelId == Channels.Unreliable ? Constants.k_nSteamNetworkingSend_Unreliable : Constants.k_nSteamNetworkingSend_Reliable;
-    EResult res = SteamNetworkingSockets.SendMessageToConnection(conn, pData, (uint)data.Length, sendFlag, out long _);
+    EResult res = DfuDedicatedServerOptions.Requested
+      ? SteamGameServerNetworkingSockets.SendMessageToConnection(conn, pData, (uint)data.Length, sendFlag, out _)
+      : SteamNetworkingSockets.SendMessageToConnection(conn, pData, (uint)data.Length, sendFlag, out _);
     if(res != EResult.k_EResultOK)
     {
       Debug.LogWarning($"Send issue: {res}");

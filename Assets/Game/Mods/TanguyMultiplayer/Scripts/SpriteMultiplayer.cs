@@ -7,11 +7,15 @@ using DaggerfallWorkshop.Game.Entity;
 using DaggerfallConnect;
 using DaggerfallWorkshop.Utility;
 using System.IO;
+using Mirror;
+using DaggerfallConnect.Arena2;
+using DaggerfallWorkshop.Game.Utility;
 
 public class SpriteMultiplayer : MonoBehaviour
 {
     [Header("Parameters")]
     public float minDistance = 0.05f;
+    // Legacy serialized prefab fields; remote footsteps now select clips by surface/distance.
     public float walkInterval = 0.5f;
     public SoundClips walkSound;
     public SoundClips attackSound;
@@ -34,8 +38,43 @@ public class SpriteMultiplayer : MonoBehaviour
 
 
     bool isAttacking = false;
-    float timeWalk = 0f;
     Coroutine checkCoroutine = null;
+
+    // Remote footsteps are presentation only. Never publish sounds or surface state.
+    const float RemoteStepDistance = 2.5f; // PlayerFootsteps default walk/run distance.
+    const float RemoteGroundTolerance = 0.35f;
+    const float RemoteMaxSampleMovement = 8f; // Discard teleports / large interpolation snaps.
+    PlayerMultiplayer footstepPlayer;
+    PositionMultiplayer footstepCoordinates;
+    CharacterController footstepController;
+    readonly RaycastHit[] footstepHits = new RaycastHit[32];
+    bool footstepSampleValid;
+    Vector3 footstepLastPosition;
+    Vector3 footstepLastWorldCompensation;
+    int footstepMapX, footstepMapY;
+    float footstepDistance;
+    bool footstepAlternate;
+    Transform footstepSupport;
+    Vector3 footstepSupportLocalPosition;
+    DaggerfallDungeon footstepContextDungeon;
+    DaggerfallInterior footstepContextInterior;
+    DaggerfallDungeon footstepWaterCacheDungeon;
+    int footstepWaterCacheBlock = -1;
+    float footstepWaterCacheSurface;
+    bool footstepWaterCacheValid;
+    bool footstepWasWet;
+    int footstepLastWaterBlock = -1;
+
+    // Remote riding audio is separate from the one-shot footstep/attack source.
+    // Allocate only for an audible mounted player, never on a dedicated server.
+    const float RemoteRidingMinDistance = 1f;
+    const float RemoteRidingMaxDistance = 25f;
+    PlayerAssets footstepPlayerAssets;
+    GameObject remoteRidingAudioObject;
+    AudioSource remoteRidingSource;
+    AudioSource remoteNeighSource;
+    AudioClip remoteSlowHoofClip, remoteNormalHoofClip, remoteCartClip, remoteNeighClip;
+    float nextRemoteNeighTime;
 
     Vector3 baseLocalPosition;
     bool baseLocalPositionCaptured = false;
@@ -116,11 +155,27 @@ public class SpriteMultiplayer : MonoBehaviour
 
     void OnDisable()
     {
+        ResetRemoteFootsteps();
+        footstepWaterCacheDungeon = null;
+        footstepWaterCacheBlock = -1;
         if (checkCoroutine != null)
         {
             StopCoroutine(checkCoroutine);
             checkCoroutine = null;
         }
+    }
+
+    // Check() uses scaled time. Stop audio even when a pause freezes that coroutine.
+    void Update()
+    {
+        if (remoteRidingAudioObject != null && GameManager.IsGamePaused)
+            StopRemoteRidingAudio();
+    }
+
+    void OnDestroy()
+    {
+        if (remoteRidingAudioObject != null)
+            Destroy(remoteRidingAudioObject);
     }
 
     private void CaptureBaseLocalPosition()
@@ -244,6 +299,8 @@ public class SpriteMultiplayer : MonoBehaviour
             return;
 
         horseMounted = mounted;
+        if (!mounted)
+            StopRemoteRidingAudio();
 
         // While downed, only remember the transport state. Revive restores the
         // appropriate alive visual after the corpse presentation has been removed.
@@ -524,6 +581,8 @@ public class SpriteMultiplayer : MonoBehaviour
             return;
 
         downedVisualActive = downed;
+        if (downed)
+            StopRemoteRidingAudio();
 
         if (downed)
             ApplyDownedCorpseVisual();
@@ -725,11 +784,6 @@ public class SpriteMultiplayer : MonoBehaviour
 
                     sprite.ChangeEnemyState(MobileStates.Move);
                     lastPos = actualPos;
-                    if (Time.time > timeWalk+ walkInterval){
-                        timeWalk = Time.time;
-                        if (aud != null)
-                            aud.PlayOneShot(walkSound);
-                    }
                 }else{
                     if (IsLycanthropeVisualActive){
                         // Werewolf/wereboar have no dedicated idle animation. Match the mounted
@@ -763,6 +817,10 @@ public class SpriteMultiplayer : MonoBehaviour
                 }
             }
 
+            // Separate from the sprite animation so paperdolls and movement during
+            // attack animations use the same local surface-aware audio.
+            UpdateRemoteFootsteps();
+
             // Keep the visual child at the same local offset under its networked root.
             // The old ground-align pass could preserve the wrong offset after a temporary
             // class/profile switch, especially with mage-type visuals.
@@ -770,6 +828,516 @@ public class SpriteMultiplayer : MonoBehaviour
 
             yield return new WaitForSeconds(0.1f);
         }
+    }
+
+    private void ResetRemoteFootsteps()
+    {
+        StopRemoteRidingAudio();
+        footstepSampleValid = false;
+        footstepDistance = 0f;
+        footstepSupport = null;
+        footstepWasWet = false;
+        footstepLastWaterBlock = -1;
+    }
+
+    private void UpdateRemoteFootsteps()
+    {
+        // On a dedicated server NetworkClient.active is false; no audio/physics work.
+        if (!NetworkClient.active || aud == null || downedVisualActive ||
+            !HasUsableProfile())
+        {
+            ResetRemoteFootsteps();
+            return;
+        }
+
+        if (footstepPlayer == null)
+        {
+            footstepPlayer = GetComponentInParent<PlayerMultiplayer>();
+            if (footstepPlayer != null)
+            {
+                footstepCoordinates = footstepPlayer.GetComponent<PositionMultiplayer>();
+                footstepController = footstepPlayer.GetComponent<CharacterController>();
+                footstepPlayerAssets = footstepPlayer.GetComponent<PlayerAssets>();
+            }
+        }
+
+        GameManager gm = GameManager.Instance;
+        if (footstepPlayer == null || footstepPlayer.isLocalPlayer || footstepPlayer.IsDownedForRevive ||
+            footstepPlayer.LifeState != PlayerMultiplayer.MultiplayerLifeState.Alive ||
+            footstepCoordinates == null || gm == null || gm.PlayerObject == null ||
+            gm.PlayerEnterExit == null || gm.StreamingWorld == null ||
+            gm.SaveLoadManager == null || gm.SaveLoadManager.LoadInProgress ||
+            gm.StreamingWorld.IsRepositioningPlayer || !gm.IsPlayingGame() ||
+            !footstepCoordinates.ShouldShowRemoteVisualForCurrentCoordinates() ||
+            (footstepCoordinates.visual != null && !footstepCoordinates.visual.activeInHierarchy))
+        {
+            ResetRemoteFootsteps();
+            return;
+        }
+
+        Vector3 position = footstepPlayer.transform.position;
+        AudioSource source = aud.AudioSource;
+        if (source == null || !source.isActiveAndEnabled ||
+            (source.spatialBlend > 0f &&
+             (position - gm.PlayerObject.transform.position).sqrMagnitude > source.maxDistance * source.maxDistance))
+        {
+            ResetRemoteFootsteps();
+            return;
+        }
+
+        PlayerEnterExit enterExit = gm.PlayerEnterExit;
+        DaggerfallDungeon dungeon = enterExit.IsPlayerInsideDungeon ? enterExit.Dungeon : null;
+        DaggerfallInterior interior = enterExit.IsPlayerInsideBuilding ? enterExit.Interior : null;
+        if (!SharesFootstepSpace(gm, position, dungeon, interior))
+        {
+            ResetRemoteFootsteps();
+            return;
+        }
+
+        StreamingWorld world = gm.StreamingWorld;
+        bool exterior = !enterExit.IsPlayerInside;
+        // The listener's loaded geometry is authoritative for the local audio effect.
+        // Reset on streaming frame changes rather than count a floating-origin snap as a step.
+        if (!footstepSampleValid || footstepContextDungeon != dungeon || footstepContextInterior != interior ||
+            (exterior && (footstepMapX != world.MapPixelX || footstepMapY != world.MapPixelY ||
+                          (footstepLastWorldCompensation - world.WorldCompensation).sqrMagnitude > 0.0001f)))
+        {
+            ResetRemoteFootsteps();
+            footstepSampleValid = true;
+            footstepContextDungeon = dungeon;
+            footstepContextInterior = interior;
+            footstepMapX = world.MapPixelX;
+            footstepMapY = world.MapPixelY;
+            footstepLastWorldCompensation = world.WorldCompensation;
+            RememberFootstepPosition(position);
+            // Establish the support at the first sample, so a moving ship does not
+            // look like the passenger is walking merely because its transform moves.
+            RaycastHit initialGround;
+            if ((dungeon == null || NetworkDungeonGrid.Contains(dungeon, position)) &&
+                TryGetFootstepGround(gm, position, out initialGround))
+                SetFootstepSupport(initialGround, position);
+            return;
+        }
+
+        Vector3 rawDelta = position - footstepLastPosition;
+        Vector3 previousPosition = footstepSupport != null
+            ? footstepSupport.TransformPoint(footstepSupportLocalPosition)
+            : footstepLastPosition;
+        Vector3 delta = position - previousPosition;
+        RememberFootstepPosition(position);
+
+        if (rawDelta.sqrMagnitude > RemoteMaxSampleMovement * RemoteMaxSampleMovement ||
+            Mathf.Abs(rawDelta.y) > 4f || delta.sqrMagnitude > RemoteMaxSampleMovement * RemoteMaxSampleMovement)
+        {
+            ResetRemoteFootsteps();
+            return;
+        }
+
+        // Riding sequences have their own cadence, not one sound per 2.5m step.
+        // Run only after the existing remote location and teleport checks pass.
+        UpdateRemoteRidingAudio(gm, exterior, position);
+
+        float horizontalDistance = new Vector2(delta.x, delta.z).magnitude;
+        if (horizontalDistance <= minDistance)
+        {
+            // Keep the partial stride but do not accumulate stationary interpolation jitter.
+            return;
+        }
+
+        footstepDistance += horizontalDistance;
+        if (footstepDistance < RemoteStepDistance)
+            return;
+
+        // At most one sound per sample: never replay a backlog after a stall.
+        footstepDistance = 0f;
+        if (dungeon != null && !NetworkDungeonGrid.Contains(dungeon, position))
+        {
+            ResetRemoteFootsteps();
+            return;
+        }
+        RaycastHit ground;
+        bool hasGroundHit = TryGetFootstepGround(gm, position, out ground);
+        if (hasGroundHit)
+            SetFootstepSupport(ground, position);
+        else
+            footstepSupport = null;
+
+        SoundClips first, second;
+        bool water;
+        if (!TrySelectFootstep(gm, position, dungeon, interior, hasGroundHit, ground,
+                               out first, out second, out water))
+            return;
+
+        // Like PlayerFootsteps, ordinary footsteps are suppressed while mounted.
+        // Exterior water splashes remain additive to the separate riding audio.
+        if (horseMounted && (!exterior || !water))
+            return;
+
+        SoundClips clip = footstepAlternate ? second : first;
+        aud.PlayOneShot((int)clip, 1, 0.7f);
+        footstepAlternate = !footstepAlternate;
+    }
+
+    private void StopRemoteRidingAudio()
+    {
+        if (remoteRidingSource != null && remoteRidingSource.isPlaying)
+            remoteRidingSource.Stop();
+        if (remoteNeighSource != null && remoteNeighSource.isPlaying)
+            remoteNeighSource.Stop();
+        nextRemoteNeighTime = 0f;
+    }
+
+    private AudioSource CreateRemoteRidingSource()
+    {
+        AudioSource source = remoteRidingAudioObject.AddComponent<AudioSource>();
+        source.playOnAwake = false;
+        source.spatialBlend = 1f;
+        source.rolloffMode = AudioRolloffMode.Linear;
+        source.minDistance = RemoteRidingMinDistance;
+        source.maxDistance = RemoteRidingMaxDistance;
+        source.dopplerLevel = 0f;
+        return source;
+    }
+
+    private void EnsureRemoteRidingAudio()
+    {
+        if (remoteRidingAudioObject != null)
+            return;
+
+        // Separate child avoids changing which AudioSource DaggerfallAudioSource
+        // resolves on its own GameObject. Neither source modifies footsteps/attacks.
+        remoteRidingAudioObject = new GameObject("MP Riding Audio");
+        remoteRidingAudioObject.transform.SetParent(footstepPlayer.transform, false);
+        remoteRidingSource = CreateRemoteRidingSource();
+        remoteRidingSource.loop = true;
+        remoteNeighSource = CreateRemoteRidingSource();
+        remoteNeighSource.loop = false;
+        remoteSlowHoofClip = aud.GetAudioClip((int)SoundClips.HorseClop);
+        remoteNormalHoofClip = aud.GetAudioClip((int)SoundClips.HorseClop2);
+        remoteCartClip = aud.GetAudioClip((int)SoundClips.HorseAndCart);
+        remoteNeighClip = aud.GetAudioClip((int)SoundClips.AnimalHorse);
+    }
+
+    private void UpdateRemoteRidingAudio(GameManager gm, bool exterior, Vector3 position)
+    {
+        if (!horseMounted || !exterior || GameManager.IsGamePaused ||
+            (position - gm.PlayerObject.transform.position).sqrMagnitude >= RemoteRidingMaxDistance * RemoteRidingMaxDistance)
+        {
+            StopRemoteRidingAudio();
+            return;
+        }
+        if (footstepPlayerAssets == null)
+            footstepPlayerAssets = footstepPlayer.GetComponent<PlayerAssets>();
+        if (footstepPlayerAssets == null)
+        {
+            StopRemoteRidingAudio();
+            return;
+        }
+
+        EnsureRemoteRidingAudio();
+        byte flags = footstepPlayerAssets.MountedAudioFlags;
+        bool moving = (flags & PlayerAssets.RidingAudioMoving) != 0;
+        bool cart = (flags & PlayerAssets.RidingAudioCart) != 0;
+        bool slow = (flags & PlayerAssets.RidingAudioSlow) != 0;
+        bool running = (flags & PlayerAssets.RidingAudioRunning) != 0;
+        float baseVolume = (gm.TransportManager != null ? gm.TransportManager.RidingVolumeScale : 0.6f)
+            * DaggerfallUnity.Settings.SoundVolume;
+        remoteRidingSource.volume = baseVolume * (slow ? 0.5f : 1f);
+        remoteRidingSource.pitch = running ? 1.2f : 1f;
+
+        if (moving)
+        {
+            AudioClip clip = cart ? remoteCartClip : (slow ? remoteSlowHoofClip : remoteNormalHoofClip);
+            if (remoteRidingSource.clip != clip)
+            {
+                remoteRidingSource.Stop();
+                remoteRidingSource.clip = clip;
+            }
+            if (clip != null && !remoteRidingSource.isPlaying)
+                remoteRidingSource.Play();
+        }
+        else if (remoteRidingSource.isPlaying)
+            remoteRidingSource.Stop();
+
+        // Vanilla neighs even when standing still, including cart mode. Use a
+        // separate 3D source so neither the hoof pitch nor slow volume affects it.
+        remoteNeighSource.volume = baseVolume;
+        if (nextRemoteNeighTime <= 0f)
+            nextRemoteNeighTime = Time.time + Random.Range(2f, 40f);
+        else if (Time.time >= nextRemoteNeighTime)
+        {
+            if (remoteNeighClip != null)
+                remoteNeighSource.PlayOneShot(remoteNeighClip);
+            nextRemoteNeighTime = Time.time + Random.Range(2f, 40f);
+        }
+    }
+
+    private bool SharesFootstepSpace(GameManager gm, Vector3 position, DaggerfallDungeon dungeon,
+                                      DaggerfallInterior interior)
+    {
+        PositionMultiplayer.PartyLocationState state = footstepCoordinates.PartyCurrentLocationState;
+        bool remoteDungeon = state == PositionMultiplayer.PartyLocationState.DungeonInterior;
+        bool remoteBuilding = state == PositionMultiplayer.PartyLocationState.BuildingInterior;
+        bool known = state != PositionMultiplayer.PartyLocationState.Unknown;
+
+        if (dungeon != null)
+        {
+            if (known && !remoteDungeon)
+                return false;
+            string id = footstepCoordinates.PartyDungeonInstanceId;
+            if (!string.IsNullOrEmpty(id) && id != dungeon.DungeonInstanceId)
+                return false;
+            // Cheap vertical rejection during movement sampling. Exact grid bounds and
+            // block checks are performed only at initialization / when a step is due.
+            return Mathf.Abs(position.y - dungeon.GridPosition.y) <= 145f;
+        }
+
+        if (interior != null)
+        {
+            if (known && !remoteBuilding)
+                return false;
+            int key = footstepCoordinates.PartyBuildingKey;
+            if (key != 0 && key != interior.EntryDoor.buildingKey)
+                return false;
+            int mapId = footstepCoordinates.NpcBuildingRevealMapID;
+            if (mapId >= 0 && gm.PlayerGPS != null && mapId != gm.PlayerGPS.CurrentMapID)
+                return false;
+            // MP buildings use a separate Y space. With party location sharing off,
+            // only the existing visibility/physical ground checks are available.
+            return Mathf.Abs(position.y - gm.PlayerObject.transform.position.y) < 80f;
+        }
+
+        return !gm.PlayerEnterExit.IsPlayerInside && !remoteDungeon && !remoteBuilding && position.y > -100f;
+    }
+
+    private float GetFootstepHalfHeight()
+    {
+        return footstepController != null
+            ? Mathf.Max(0.1f, footstepController.height * 0.5f * Mathf.Abs(footstepController.transform.lossyScale.y))
+            : 0.95f;
+    }
+
+    private Vector3 GetFootstepRayOrigin(Vector3 position)
+    {
+        return footstepController != null
+            ? footstepController.transform.TransformPoint(footstepController.center)
+            : position;
+    }
+
+    private bool TryGetFootstepGround(GameManager gm, Vector3 position, out RaycastHit ground)
+    {
+        ground = default(RaycastHit);
+        // Use the physical network root, not the sprite (which has visual Y adjustments).
+        Vector3 origin = GetFootstepRayOrigin(position);
+        float range = Mathf.Max(2f, GetFootstepHalfHeight() + RemoteGroundTolerance);
+        int count = Physics.RaycastNonAlloc(origin, Vector3.down, footstepHits, range,
+                                             Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+        // A full buffer can omit the closest floor. Fail silently rather than select
+        // a random material or allocate a RaycastAll array.
+        if (count == footstepHits.Length)
+            return false;
+        float best = float.MaxValue;
+        for (int i = 0; i < count; i++)
+        {
+            RaycastHit hit = footstepHits[i];
+            if (hit.collider == null || hit.distance >= best)
+                continue;
+            Transform hitTransform = hit.collider.transform;
+            if (hitTransform.IsChildOf(gm.PlayerObject.transform) ||
+                hit.collider.GetComponentInParent<PlayerMultiplayer>() != null)
+                continue;
+            // Remote NPC/enemy collision proxies are not floor material either.
+            if (hit.collider.GetComponentInParent<DaggerfallEntityBehaviour>() != null)
+                continue;
+            ground = hit;
+            best = hit.distance;
+        }
+        return ground.collider != null;
+    }
+
+    private void RememberFootstepPosition(Vector3 position)
+    {
+        footstepLastPosition = position;
+        if (footstepSupport != null)
+            footstepSupportLocalPosition = footstepSupport.InverseTransformPoint(position);
+    }
+
+    private void SetFootstepSupport(RaycastHit hit, Vector3 position)
+    {
+        // Only use close physical surfaces as moving reference frames, not a deep
+        // terrain hit below a swimmer or a levitating player.
+        footstepSupport = hit.distance <= GetFootstepHalfHeight() + RemoteGroundTolerance
+            ? hit.collider.transform : null;
+        RememberFootstepPosition(position);
+    }
+
+    private static int GetFootstepTerrainTile(DaggerfallTerrain terrain, Vector3 position)
+    {
+        // Same coordinate conversion and /4 variant removal as StreamingWorld.
+        int dim = MapsFile.WorldMapTileDim;
+        if (terrain == null || terrain.TileMap == null || terrain.TileMap.Length < dim * dim)
+            return -1;
+        Vector3 relative = position - terrain.transform.position;
+        float size = MapsFile.WorldMapTerrainDim * MeshReader.GlobalScale;
+        int x = Mathf.Clamp((int)(dim * relative.x / size), 0, dim - 1);
+        int z = Mathf.Clamp((int)(dim * relative.z / size), 0, dim - 1);
+        return terrain.TileMap[z * dim + x].r / 4;
+    }
+
+    private static bool IsFootstepWaterTile(int tile)
+    {
+        // PlayerMotor.OnShallowWaterTile plus the full-water tile.
+        return tile == 0 || tile == 5 || tile == 6 || tile == 8 || tile == 20 ||
+               tile == 21 || tile == 23 || tile == 30 || tile == 31 ||
+               (tile >= 33 && tile <= 36) || tile == 49;
+    }
+
+    private bool TrySelectFootstep(GameManager gm, Vector3 position, DaggerfallDungeon dungeon,
+                                    DaggerfallInterior interior, bool hasHit, RaycastHit ground,
+                                    out SoundClips first, out SoundClips second, out bool water)
+    {
+        first = SoundClips.PlayerFootstepStone1;
+        second = SoundClips.PlayerFootstepStone2;
+        water = false;
+        bool grounded = hasHit && ground.distance <= GetFootstepHalfHeight() + RemoteGroundTolerance;
+
+        if (dungeon != null)
+        {
+            if (hasHit)
+            {
+                DaggerfallDungeon hitDungeon = ground.collider.GetComponentInParent<DaggerfallDungeon>();
+                if (hitDungeon != null && hitDungeon != dungeon)
+                    return false;
+            }
+            int block = dungeon.GetPlayerBlockIndex(position);
+            if (block < 0)
+                return false;
+            float surface;
+            if (block != footstepLastWaterBlock)
+                footstepWasWet = false;
+            footstepLastWaterBlock = block;
+            if (TryGetRemoteDungeonWater(gm, dungeon, block, position, out surface))
+            {
+                // Match PlayerEnterExit's swimming threshold and PlayerFootsteps' shallow
+                // and reset offsets. Swimming does not require floor contact.
+                bool swimming = position.y + 50 * MeshReader.GlobalScale - 0.95f < surface;
+                bool shallow = position.y - 0.57f < surface ||
+                               (footstepWasWet && position.y - 0.95f < surface);
+                if (swimming || shallow)
+                {
+                    first = second = swimming ? SoundClips.SplashSmall : SoundClips.SplashSmallLow;
+                    water = true;
+                    footstepWasWet = true;
+                    return swimming || grounded;
+                }
+            }
+            footstepWasWet = false;
+            return grounded;
+        }
+
+        footstepWasWet = false;
+        if (interior != null)
+        {
+            if (hasHit)
+            {
+                DaggerfallInterior hitInterior = ground.collider.GetComponentInParent<DaggerfallInterior>();
+                if (hitInterior != null && hitInterior != interior)
+                    return false;
+            }
+            first = SoundClips.PlayerFootstepWood1;
+            second = SoundClips.PlayerFootstepWood2;
+            return grounded;
+        }
+
+        if (!hasHit)
+            return false;
+
+        DaggerfallTerrain terrain = ground.collider.GetComponent<DaggerfallTerrain>();
+        int tile = GetFootstepTerrainTile(terrain, position);
+        if (terrain != null && tile < 0)
+            return false; // Terrain is not ready yet.
+        if (terrain != null && IsFootstepWaterTile(tile))
+        {
+            // Vanilla uses SplashSmall for both exterior water walking and swimming.
+            first = second = SoundClips.SplashSmall;
+            water = true;
+            return true;
+        }
+        if (!grounded)
+            return false;
+        if (tile == 46 || tile == 47 || tile == 55 || ground.collider.tag == "StaticGeometry")
+            return true;
+
+        // Use the actual terrain climate when available, not the listener's map tile.
+        int climate = terrain != null ? terrain.MapData.worldClimate :
+                      (gm.PlayerGPS != null ? gm.PlayerGPS.CurrentClimateIndex : -1);
+        bool snow = climate >= 0 && DaggerfallUnity.Instance.WorldTime.Now.SeasonValue == DaggerfallDateTime.Seasons.Winter &&
+                    !WeatherManager.IsSnowFreeClimate(climate);
+        first = snow ? SoundClips.PlayerFootstepSnow1 : SoundClips.PlayerFootstepOutside1;
+        second = snow ? SoundClips.PlayerFootstepSnow2 : SoundClips.PlayerFootstepOutside2;
+        return true;
+    }
+
+    private bool TryGetRemoteDungeonWater(GameManager gm, DaggerfallDungeon dungeon, int block,
+                                           Vector3 position, out float surface)
+    {
+        surface = 0f;
+        if (block < 0)
+            return false;
+        DFLocation.DungeonBlock blockData;
+        dungeon.GetBlockData(block, out blockData);
+        if (blockData.WaterLevel == 10000)
+            return false;
+
+        // Offset-aware classic water surface; never use the raw water height at Y=0.
+        float baseY = Mathf.Abs(dungeon.PositionY) > 0.01f ? dungeon.PositionY : dungeon.transform.position.y;
+        surface = baseY - blockData.WaterLevel * MeshReader.GlobalScale;
+        if (!NetworkServer.active || !dungeon.IsNetworkDungeonInstance)
+            return true;
+
+        // Host-side generated water can differ slightly from the classic height.
+        // Reuse the local PlayerEnterExit cache if both players are in the same block.
+        float visualY;
+        if (dungeon.GetPlayerBlockIndex(gm.PlayerObject.transform.position) == block &&
+            gm.PlayerEnterExit.TryGetDungeonWaterSurfaceWorldY(out visualY))
+        {
+            surface = visualY;
+            return true;
+        }
+
+        // Otherwise mirror PlayerEnterExit's visual fallback, with positive AND
+        // negative caching per dungeon/block. No repeated renderer scan per step.
+        if (footstepWaterCacheDungeon != dungeon || footstepWaterCacheBlock != block)
+        {
+            footstepWaterCacheDungeon = dungeon;
+            footstepWaterCacheBlock = block;
+            footstepWaterCacheValid = false;
+            float best = float.MaxValue;
+            Renderer[] renderers = dungeon.GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer renderer = renderers[i];
+                if (renderer == null)
+                    continue;
+                Material material = renderer.sharedMaterial;
+                if (renderer.gameObject.name.IndexOf("water", System.StringComparison.OrdinalIgnoreCase) < 0 &&
+                    (material == null || material.name.IndexOf("water", System.StringComparison.OrdinalIgnoreCase) < 0))
+                    continue;
+                Bounds bounds = renderer.bounds;
+                float dx = Mathf.Max(0f, Mathf.Max(bounds.min.x - position.x, position.x - bounds.max.x));
+                float dz = Mathf.Max(0f, Mathf.Max(bounds.min.z - position.z, position.z - bounds.max.z));
+                float score = dx * dx + dz * dz;
+                if (score < best)
+                {
+                    best = score;
+                    footstepWaterCacheSurface = bounds.center.y;
+                    footstepWaterCacheValid = true;
+                }
+            }
+        }
+        if (footstepWaterCacheValid)
+            surface = footstepWaterCacheSurface;
+        return true;
     }
 
     public void playAttack()

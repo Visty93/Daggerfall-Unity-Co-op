@@ -42,6 +42,10 @@ namespace DaggerfallWorkshop.Game.Utility.ModSupport
 
         bool alreadyAtStartMenuState            = false;
         static bool alreadyStartedInit          = false;
+        string dedicatedConfigDirectory;
+        bool hasDedicatedModOverrides;
+        internal string DedicatedModStartupError { get; private set; }
+        internal bool DedicatedInventoryExported { get; private set; }
         [SerializeField]
         List<Mod> mods;
         public static readonly fsSerializer _serializer = new fsSerializer();
@@ -157,6 +161,40 @@ namespace DaggerfallWorkshop.Game.Utility.ModSupport
             else
             {
                 Debug.LogWarningFormat("Mod system is enabled but directory {0} doesn't exist.", ModDirectory);
+            }
+
+            if (Instance == this && DaggerfallUnity.Settings.LypyL_ModSystem && Mirror.DfuDedicatedServerOptions.Requested)
+                LoadDedicatedModOverrides();
+        }
+
+        private void LoadDedicatedModOverrides()
+        {
+            const string fileName = "ServerModOverrides.json";
+            try
+            {
+                dedicatedConfigDirectory = Path.GetDirectoryName(DedicatedServerConfig.ResolvePath(Mirror.DfuDedicatedServerOptions.Current));
+                string path = Path.Combine(dedicatedConfigDirectory, fileName);
+                string json;
+                try { json = File.ReadAllText(path); }
+                catch (FileNotFoundException) { return; }
+                catch (DirectoryNotFoundException) { return; }
+
+                var overrides = DedicatedServerConfig.ParseModOverrides(json);
+                // Keep the regular DFU profile separate for as long as this server uses the override file.
+                hasDedicatedModOverrides = true;
+                foreach (Mod mod in mods)
+                {
+                    bool enabled;
+                    if (overrides.TryGetValue(mod.FileName.Trim(), out enabled))
+                    {
+                        mod.Enabled = enabled;
+                        Debug.LogFormat("[DFUDedicated] Mod override: {0} is {1}.", mod.Title, enabled ? "enabled" : "disabled");
+                    }
+                }
+            }
+            catch (Exception e)
+            {
+                DedicatedModStartupError = "Cannot load " + fileName + ": " + e.Message;
             }
         }
 
@@ -692,6 +730,8 @@ namespace DaggerfallWorkshop.Game.Utility.ModSupport
             if (alreadyStartedInit)
                 return;
 
+            if (dedicatedConfigDirectory != null)
+                DedicatedInventoryExported = ModCompatibilityPolicy.ExportServerInventory(dedicatedConfigDirectory);
             alreadyStartedInit = true;
             WriteModSettings();
 
@@ -801,7 +841,7 @@ namespace DaggerfallWorkshop.Game.Utility.ModSupport
         {
             try
             {
-                if (ModManager.Instance.mods == null || ModManager.Instance.mods.Count <= 0)
+                if (ModManager.Instance.hasDedicatedModOverrides || ModManager.Instance.mods == null || ModManager.Instance.mods.Count <= 0)
                 {
                     return false;
                 }
@@ -1336,6 +1376,9 @@ namespace DaggerfallWorkshop.Game.Utility.ModSupport
 
         public void StateManager_OnStateChange(StateManager.StateTypes state)
         {
+            if (DedicatedModStartupError != null)
+                return;
+
             if (state == StateManager.StateTypes.Start)
             {
                 alreadyAtStartMenuState = true;

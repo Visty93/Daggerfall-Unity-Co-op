@@ -1,5 +1,6 @@
 // C&C-specific gameplay adapter. The original mod and generic API stay unchanged.
 // Uses the installed mod's cooking/rest implementation; never borrows Camping.Tent/Fire.
+// Also shares the native camping flag for Rest Together; C&C calculates sleep quality itself.
 using System;
 using System.Reflection;
 using UnityEngine;
@@ -22,6 +23,11 @@ namespace DaggerfallCoop.Compatibility
         DaggerfallListPickerWindow.OnItemPickedEventHandler nativePick;
         DaggerfallMessageBox.MessageBoxButtons restButton, cookButton, cancelButton;
         bool warned;
+        // Shared-rest adapter state, independent of camp interaction callbacks.
+        FieldInfo campingField;
+        bool ownsCampingState;
+        bool previousCampingState;
+        bool restWarned;
 
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
         static void Boot()
@@ -35,7 +41,9 @@ namespace DaggerfallCoop.Compatibility
         {
             if (instance != null && instance != this) { Destroy(gameObject); return; }
             instance = this;
-            Debug.Log("[CCCampMP] v0.20 loaded; original camp button rendering restored.");
+            MultiplayerPartyManager.QuerySharedRestShelter += QueryCamping;
+            MultiplayerPartyManager.SharedRestShelterChanged += OnSharedRestShelterChanged;
+            Debug.Log("[CCCampMP] v0.21 loaded; camp interactions and shared resting.");
             if (!GenericModObjectSync.RegisterActivationHandler(Profile, Activate))
                 Debug.LogWarning("[CCCampMP] A camp interaction adapter is already registered.");
         }
@@ -43,7 +51,95 @@ namespace DaggerfallCoop.Compatibility
         {
             if (instance != this) return;
             GenericModObjectSync.UnregisterActivationHandler(Profile, Activate);
+            MultiplayerPartyManager.QuerySharedRestShelter -= QueryCamping;
+            MultiplayerPartyManager.SharedRestShelterChanged -= OnSharedRestShelterChanged;
+            ReleaseCamping();
             instance = null;
+        }
+
+        bool ResolveCamping()
+        {
+            if (ModManager.Instance == null) return false;
+            var mod = ModManager.Instance.GetMod(ModTitle);
+            if (mod == null || !mod.Enabled || !mod.IsReady) return false;
+            if (campingField != null) return true;
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                var type = assembly.GetType("ClimatesCalories.ClimateCalories", false);
+                if (type == null) continue;
+                var field = type.GetField("camping", StaticMembers);
+                if (field != null && field.FieldType == typeof(bool) && !field.IsInitOnly && !field.IsLiteral)
+                {
+                    campingField = field;
+                    return true;
+                }
+            }
+            WarnOnce("Native camping flag unavailable in this C&C version.");
+            return false;
+        }
+
+        void WarnOnce(string reason)
+        {
+            if (restWarned) return;
+            restWarned = true;
+            Debug.LogWarning("[CCRestMP] " + reason);
+        }
+
+        bool QueryCamping()
+        {
+            // This is invoked only for a real multiplayer Rest Together start.
+            // Never report a previous remote session as a new native camp action.
+            if (ownsCampingState || !isActiveAndEnabled) return false;
+            try
+            {
+                return ResolveCamping() && (bool)campingField.GetValue(null);
+            }
+            catch (Exception error)
+            {
+                WarnOnce("Could not read camping state: " + error.Message);
+                return false;
+            }
+        }
+
+        void OnSharedRestShelterChanged(bool sheltered)
+        {
+            if (!sheltered)
+            {
+                ReleaseCamping();
+                return;
+            }
+            if (ownsCampingState || !isActiveAndEnabled) return;
+            try
+            {
+                if (!ResolveCamping()) return;
+                previousCampingState = (bool)campingField.GetValue(null);
+                campingField.SetValue(null, true);
+                ownsCampingState = true;
+                Debug.Log("[CCRestMP] Shared camp resting enabled.");
+            }
+            catch (Exception error)
+            {
+                WarnOnce("Could not apply camping state: " + error.Message);
+            }
+        }
+
+        void ReleaseCamping()
+        {
+            if (!ownsCampingState) return;
+            ownsCampingState = false;
+            try
+            {
+                // Restore only the flag we borrowed. Sleep.campSleep is intentionally
+                // left alone so C&C remembers the camp when it processes waking up.
+                if (campingField != null && (bool)campingField.GetValue(null))
+                    campingField.SetValue(null, previousCampingState);
+                Debug.Log("[CCRestMP] Shared camp resting released.");
+            }
+            catch (Exception error)
+            {
+                WarnOnce("Could not restore camping state: " + error.Message);
+            }
+            previousCampingState = false;
         }
 
         static bool Ready(out GameObject player, object ownedWindow)

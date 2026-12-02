@@ -324,6 +324,29 @@ public class TimeCatcher : NetworkBehaviour
         }
     }
 
+    // Request a fresh, ordered leader sample after the shared-rest end notice.
+    // This uses the existing clock protocol and never raises time independently.
+    public static bool RequestRemoteRestFinalClock()
+    {
+        if (localInstance == null || !localInstance.isLocalPlayer ||
+            localInstance.IsLoadInProgress() || !localInstance.EnsureWorldTime() ||
+            !NetworkClient.ready) return false;
+        localInstance.RefreshRoute();
+        if (!localInstance.routeKnown || localInstance.localLeader == localInstance.netId)
+            return false;
+        // Preserve unrelated local time proposals rather than discarding them.
+        localInstance.CaptureSharedAdvance();
+        if (localInstance.pendingProposal != 0UL) return false;
+        // New token rejects in-flight samples from before the end of rest.
+        // Retain post-load readiness: this is not a load or route change.
+        localInstance.requestToken++;
+        if (localInstance.requestToken == 0UL) localInstance.requestToken++;
+        localInstance.waitingForFreshSample = true;
+        localInstance.lastDelivery = 0UL;
+        localInstance.SynchronizeNow("remote-rest-end");
+        return true;
+    }
+
     public static void RefreshLeaderTimeAfterRestWithoutLeader()
     {
         if (localInstance == null || !localInstance.isLocalPlayer ||
@@ -491,6 +514,8 @@ public class TimeCatcher : NetworkBehaviour
         lastDelivery = delivery;
         waitingForFreshSample = false;
         ApplySyncedTime(seconds, "party-leader-" + leader);
+        if (freshReply)
+            MultiplayerPartyManager.NotifyRemoteRestFinalClockApplied();
     }
 
     [Command]

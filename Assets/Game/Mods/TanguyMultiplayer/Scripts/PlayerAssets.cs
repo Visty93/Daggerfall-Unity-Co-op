@@ -55,6 +55,16 @@ public class PlayerAssets : NetworkBehaviour
     [SyncVar(hook = nameof(OnHorseMountedChanged))]
     public bool horseMounted;
 
+    // Cosmetic riding audio only. Reuse the existing mounted-state Command and
+    // send only when the transport or vanilla movement state changes.
+    public const byte RidingAudioCart = 1;
+    public const byte RidingAudioMoving = 2;
+    public const byte RidingAudioSlow = 4;
+    public const byte RidingAudioRunning = 8;
+    [SyncVar]
+    private byte mountedAudioFlags;
+    public byte MountedAudioFlags { get { return mountedAudioFlags; } }
+
     // Cosmetic-only remote presentation of DFU's real local lycanthrope transformation.
     // 0 = normal, 1 = werewolf, 2 = wereboar.
     [SyncVar(hook = nameof(OnLycanthropeVisualStateChanged))]
@@ -88,6 +98,7 @@ public class PlayerAssets : NetworkBehaviour
     private const float PROFILE_CHECK_INTERVAL = 0.50f;
 
     private bool lastSentHorseMounted = false;
+    private byte lastSentMountedAudioFlags;
     private bool hasSentHorseMounted = false;
     private float nextHorseStateCheckTime = 0f;
     private const float HORSE_STATE_CHECK_INTERVAL = 0.10f;
@@ -142,7 +153,11 @@ public class PlayerAssets : NetworkBehaviour
         if (isLocalPlayer)
             init();
         else
+        {
             Invoke("initProperAsset", 0.5f); //Delaying assets finding because sometimes the SyncVar aren't already set on start
+            if (GetComponent<RemotePlayerDirectionArrow>() == null)
+                gameObject.AddComponent<RemotePlayerDirectionArrow>();
+        }
     }
 
     void Update()
@@ -361,15 +376,33 @@ public class PlayerAssets : NetworkBehaviour
         nextHorseStateCheckTime = now + HORSE_STATE_CHECK_INTERVAL;
 
         bool currentHorseMounted = false;
+        byte currentAudioFlags = 0;
         try
         {
-            TransportManager transportManager =
-                GameManager.Instance != null ? GameManager.Instance.TransportManager : null;
+            GameManager gm = GameManager.Instance;
+            TransportManager transportManager = gm != null ? gm.TransportManager : null;
+            if (transportManager == null)
+                return; // Local player may be rebuilding during a load.
 
-            currentHorseMounted =
-                transportManager != null &&
-                (transportManager.TransportMode == TransportModes.Horse ||
-                 transportManager.TransportMode == TransportModes.Cart);
+            TransportModes mode = transportManager.TransportMode;
+            currentHorseMounted = mode == TransportModes.Horse || mode == TransportModes.Cart;
+            if (currentHorseMounted)
+            {
+                if (mode == TransportModes.Cart)
+                    currentAudioFlags |= RidingAudioCart;
+
+                // Same conditions as vanilla TransportManager.Update(). No speed
+                // guessing from interpolated remote positions or character stats.
+                PlayerMotor motor = gm.PlayerMotor;
+                if (motor != null && motor.IsGrounded && !motor.IsStandingStill && !GameManager.IsGamePaused)
+                {
+                    currentAudioFlags |= RidingAudioMoving;
+                    if (motor.IsMovingLessThanHalfSpeed)
+                        currentAudioFlags |= RidingAudioSlow;
+                    if (motor.IsRunning)
+                        currentAudioFlags |= RidingAudioRunning;
+                }
+            }
         }
         catch
         {
@@ -380,28 +413,34 @@ public class PlayerAssets : NetworkBehaviour
 
         if (!force &&
             hasSentHorseMounted &&
-            currentHorseMounted == lastSentHorseMounted)
+            currentHorseMounted == lastSentHorseMounted &&
+            currentAudioFlags == lastSentMountedAudioFlags)
             return;
 
         hasSentHorseMounted = true;
         lastSentHorseMounted = currentHorseMounted;
+        lastSentMountedAudioFlags = currentAudioFlags;
 
         if (isServer)
-            ServerSetHorseMounted(currentHorseMounted);
+            ServerSetHorseMounted(currentHorseMounted, currentAudioFlags);
         else
-            cmdSetHorseMounted(currentHorseMounted);
+            cmdSetHorseMounted(currentHorseMounted, currentAudioFlags);
     }
 
     [Command]
-    private void cmdSetHorseMounted(bool mounted)
+    private void cmdSetHorseMounted(bool mounted, byte audioFlags)
     {
-        ServerSetHorseMounted(mounted);
+        ServerSetHorseMounted(mounted, audioFlags);
     }
 
     [Server]
-    private void ServerSetHorseMounted(bool mounted)
+    private void ServerSetHorseMounted(bool mounted, byte audioFlags)
     {
         horseMounted = mounted;
+        audioFlags = (byte)(audioFlags & (RidingAudioCart | RidingAudioMoving | RidingAudioSlow | RidingAudioRunning));
+        if ((audioFlags & RidingAudioMoving) == 0)
+            audioFlags = (byte)(audioFlags & RidingAudioCart);
+        mountedAudioFlags = mounted ? audioFlags : (byte)0;
     }
 
     private void OnHorseMountedChanged(bool oldValue, bool newValue)
@@ -758,25 +797,47 @@ public class PlayerAssets : NetworkBehaviour
     const string PaperdollAttackPreferenceKey = "DFUCoop.RemotePaperdollAttacks";
     const float PaperdollAttackDuration = 0.44f;
     static bool paperdollPreferenceLoaded;
-    static bool paperdollPreference;
+    static RemotePlayerAppearanceMode paperdollPreference;
 
-    public static bool UseRemotePaperdolls
+    public enum RemotePlayerAppearanceMode
+    {
+        AnimatedSprites = 0,
+        Paperdolls = 1,
+        Hybrid = 2,
+    }
+
+    public static RemotePlayerAppearanceMode RemoteAppearanceMode
     {
         get
         {
             if (!paperdollPreferenceLoaded)
             {
-                paperdollPreference = PlayerPrefs.GetInt(PaperdollPreferenceKey, 0) != 0;
+                // Retain the existing key and its 0/1 values so upgrading preserves
+                // the viewer's animated-sprite/paperdoll preference. Hybrid adds 2.
+                paperdollPreference = (RemotePlayerAppearanceMode)Mathf.Clamp(
+                    PlayerPrefs.GetInt(PaperdollPreferenceKey, 0), 0, 2);
                 paperdollPreferenceLoaded = true;
             }
             return paperdollPreference;
         }
         set
         {
-            if (UseRemotePaperdolls == value) return;
+            value = (RemotePlayerAppearanceMode)Mathf.Clamp((int)value, 0, 2);
+            if (RemoteAppearanceMode == value) return;
             paperdollPreference = value;
-            PlayerPrefs.SetInt(PaperdollPreferenceKey, value ? 1 : 0);
+            PlayerPrefs.SetInt(PaperdollPreferenceKey, (int)value);
             PlayerPrefs.Save();
+        }
+    }
+
+    // Both paperdoll modes use the existing appearance subscription and cache.
+    public static bool UseRemotePaperdolls
+    {
+        get { return RemoteAppearanceMode != RemotePlayerAppearanceMode.AnimatedSprites; }
+        set
+        {
+            RemoteAppearanceMode = value ? RemotePlayerAppearanceMode.Paperdolls :
+                RemotePlayerAppearanceMode.AnimatedSprites;
         }
     }
 
@@ -900,14 +961,25 @@ public class PlayerAssets : NetworkBehaviour
     bool sentPaperdollInterest;
 
     GameObject remotePaperdollObject;
-    SpriteRenderer remotePaperdollRenderer;
-    Sprite remotePaperdollSprite;
+    MeshRenderer remotePaperdollRenderer;
+    Mesh remotePaperdollMesh;
+    Material remotePaperdollMaterial;
+    bool remotePaperdollFlipped;
+    static readonly Vector2[] PaperdollUV = {
+        new Vector2(0, 0), new Vector2(0, 1), new Vector2(1, 1), new Vector2(1, 0),
+        new Vector2(0, 0), new Vector2(0, 1), new Vector2(1, 1), new Vector2(1, 0),
+    };
+    static readonly Vector2[] PaperdollFlippedUV = {
+        new Vector2(1, 0), new Vector2(1, 1), new Vector2(0, 1), new Vector2(0, 0),
+        new Vector2(1, 0), new Vector2(1, 1), new Vector2(0, 1), new Vector2(0, 0),
+    };
     Texture2D remotePaperdollTexture;
     int displayedPaperdollRevision = -1;
     float nextRemotePaperdollCheck;
     Vector3 lastPaperdollRootPosition;
     bool paperdollRootPositionInitialized;
     bool paperdollCameraBehind;
+    bool hybridFrontPaperdoll;
     float paperdollStepPhase;
     float paperdollMovingBlend;
     float paperdollMovingBlendVelocity;
@@ -1186,9 +1258,14 @@ public class PlayerAssets : NetworkBehaviour
     void TickRemotePaperdoll()
     {
         if (!NetworkClient.active || isLocalPlayer || spriteMultiplayer == null) return;
-        UpdateRemotePaperdollPose(); // Every frame, independent of appearance-message cadence.
-        if (Time.unscaledTime < nextRemotePaperdollCheck) return;
-        nextRemotePaperdollCheck = Time.unscaledTime + 0.15f;
+        if (!UseRemotePaperdolls)
+        {
+            hybridFrontPaperdoll = false;
+            if (remotePaperdollObject != null) remotePaperdollObject.SetActive(false);
+            spriteMultiplayer.SetPaperdollVisualActive(false);
+            UpdateRemotePaperdollPose();
+            return;
+        }
         PaperdollVisualSnapshot snapshot;
         bool available = receivedAppearances.TryGetValue(netId, out snapshot);
         if (available && snapshot.werebeast != 0)
@@ -1218,19 +1295,51 @@ public class PlayerAssets : NetworkBehaviour
             !spriteMultiplayer.IsLycanthropeVisualActive &&
             !spriteMultiplayer.IsDownedVisualActive &&
             snapshot.werebeast == 0;
-        if (show && snapshot.revision != displayedPaperdollRevision)
+        // Turning and visibility must react every frame. Only texture construction
+        // is throttled; it must not delay a hybrid switch or leave a hidden player up.
+        if (show && snapshot.revision != displayedPaperdollRevision &&
+            Time.unscaledTime >= nextRemotePaperdollCheck)
+        {
+            nextRemotePaperdollCheck = Time.unscaledTime + 0.15f;
             BuildRemotePaperdoll(snapshot);
+        }
+        if (RemoteAppearanceMode == RemotePlayerAppearanceMode.Hybrid)
+            show = show && IsHybridPaperdollFacingViewer();
+        else
+            hybridFrontPaperdoll = false;
+
+        bool wasVisible = remotePaperdollObject != null && remotePaperdollObject.activeSelf;
+        show = show && remotePaperdollMesh != null && remotePaperdollTexture != null;
         if (remotePaperdollObject != null)
-            remotePaperdollObject.SetActive(show && remotePaperdollSprite != null);
-        spriteMultiplayer.SetPaperdollVisualActive(show && remotePaperdollSprite != null);
+            remotePaperdollObject.SetActive(show);
+        spriteMultiplayer.SetPaperdollVisualActive(show);
+        UpdateRemotePaperdollPose(!wasVisible);
     }
 
-    void UpdateRemotePaperdollPose()
+    bool IsHybridPaperdollFacingViewer()
+    {
+        Camera cam = Camera.main;
+        if (cam == null) return false;
+        Vector3 toViewer = cam.transform.position - transform.position;
+        Vector3 forward = transform.forward;
+        toViewer.y = forward.y = 0f;
+        if (toViewer.sqrMagnitude < 0.001f || forward.sqrMagnitude < 0.001f)
+            return hybridFrontPaperdoll;
+
+        // The normal eight-direction front sector is +/-22.5 degrees. Enter at
+        // 20 and leave at 25 to avoid rapid sprite/paperdoll flicker at its edge.
+        float threshold = Mathf.Cos((hybridFrontPaperdoll ? 25f : 20f) * Mathf.Deg2Rad);
+        hybridFrontPaperdoll = Vector3.Dot(forward.normalized, toViewer.normalized) >= threshold;
+        return hybridFrontPaperdoll;
+    }
+
+    void UpdateRemotePaperdollPose(bool snapFacing = false)
     {
         if (remotePaperdollObject == null || !remotePaperdollObject.activeSelf)
         {
             paperdollRootPositionInitialized = false;
             paperdollMovingBlend = 0f;
+            paperdollMovingBlendVelocity = 0f;
             return;
         }
         Camera cam = Camera.main;
@@ -1263,20 +1372,21 @@ public class PlayerAssets : NetworkBehaviour
         remotePaperdollObject.transform.localScale = Vector3.one;
 
         // This renderer is visual-only; it NEVER changes PlayerMultiplayer rotation.
-        // SpriteRenderer's FRONT normal is local -Z (not +Z). The previous
-        // LookRotation(+direction) exposed its back, mirroring even camera mode.
-        // Aim -Z towards the viewer for the real paperdoll orientation.
+        // Keep the original paperdoll's front normal at local -Z.
         // Two-sided modes still show the back mirrored in mode 1 and
-        // compensate with flipX when behind in mode 2.
+        // compensate by flipping the UVs when behind in mode 2.
         Vector3 direction = cam.transform.position - remotePaperdollObject.transform.position;
         direction.y = 0f; // Keep completely upright, even when looking up or down.
         if (direction.sqrMagnitude < 0.001f) return;
-        int turnMode = RemotePaperdollTurnMode;
+        // Hybrid's front artwork always faces the viewer, like the class sprite
+        // it replaces. Preserve the user's full-paperdoll turn setting separately.
+        int turnMode = RemoteAppearanceMode == RemotePlayerAppearanceMode.Hybrid
+            ? 0 : RemotePaperdollTurnMode;
         Quaternion facing;
         if (turnMode == 0)
         {
             facing = Quaternion.LookRotation(-direction.normalized, Vector3.up);
-            remotePaperdollRenderer.flipX = false;
+            SetRemotePaperdollFlip(false);
         }
         else
         {
@@ -1292,7 +1402,7 @@ public class PlayerAssets : NetworkBehaviour
             float facingDot = Vector3.Dot(forward, direction.normalized);
             if (facingDot < -0.12f) paperdollCameraBehind = true;
             else if (facingDot > 0.12f) paperdollCameraBehind = false;
-            remotePaperdollRenderer.flipX = (turnMode == 2 && paperdollCameraBehind);
+            SetRemotePaperdollFlip(turnMode == 2 && paperdollCameraBehind);
         }
         // A quick wind-up, strike and recovery. The curve starts by moving in
         // the opposite direction, then briefly leans into the hit before returning.
@@ -1339,8 +1449,30 @@ public class PlayerAssets : NetworkBehaviour
         Quaternion targetRotation = facing * Quaternion.Euler(attackPitch, 0f, tilt + attackRoll);
         // Smooth cosmetic turning, do not alter the network proxy's rotation.
         float rotationBlend = 1f - Mathf.Exp(-14f * dt);
-        remotePaperdollObject.transform.rotation = Quaternion.Slerp(
+        remotePaperdollObject.transform.rotation = snapFacing ? targetRotation : Quaternion.Slerp(
             remotePaperdollObject.transform.rotation, targetRotation, rotationBlend);
+    }
+
+    // Used only by the cosmetic direction marker. Read the active artwork, not
+    // the fixed proxy capsule, so mounted/modded visuals keep an overhead gap.
+    public float GetRemoteVisualTopY()
+    {
+        if (remotePaperdollObject != null && remotePaperdollObject.activeInHierarchy &&
+            remotePaperdollRenderer != null && remotePaperdollRenderer.enabled)
+            return remotePaperdollRenderer.bounds.max.y;
+        if (spriteMultiplayer != null && spriteMultiplayer.sprite != null)
+        {
+            Renderer renderer = spriteMultiplayer.sprite.GetComponent<Renderer>();
+            if (renderer != null && renderer.enabled && renderer.gameObject.activeInHierarchy)
+                return renderer.bounds.max.y;
+        }
+        return transform.position.y + 0.9f;
+    }
+
+    public Vector3 GetRemoteVisualFootPosition()
+    {
+        return transform.TransformPoint(new Vector3(0f,
+            paperdollCrouching ? PaperdollCrouchingFootY : PaperdollStandingFootY, 0f));
     }
 
     // The paperdoll texture includes a transparent margin below the character's
@@ -1374,6 +1506,36 @@ public class PlayerAssets : NetworkBehaviour
         // Unknown/custom body with no detectable foot pixels in the lower quarter:
         // leave the old bottom-of-texture pivot rather than misaligning it.
         return 0f;
+    }
+
+    // A native cutout billboard writes scene depth and receives DFU fog, unlike
+    // Unity's default transparent SpriteRenderer. Duplicate the quad with opposite
+    // winding/normals so both existing paperdoll facing modes remain visible.
+    void UpdateRemotePaperdollMesh(int width, int height, float footPivotY)
+    {
+        float halfWidth = PaperdollWorldHeight * width / (float)height * 0.5f;
+        float bottom = -footPivotY * PaperdollWorldHeight;
+        float top = bottom + PaperdollWorldHeight;
+        Vector3 bl = new Vector3(-halfWidth, bottom, 0f);
+        Vector3 tl = new Vector3(-halfWidth, top, 0f);
+        Vector3 tr = new Vector3(halfWidth, top, 0f);
+        Vector3 br = new Vector3(halfWidth, bottom, 0f);
+        remotePaperdollMesh.Clear();
+        remotePaperdollMesh.vertices = new[] { bl, tl, tr, br, bl, tl, tr, br };
+        remotePaperdollMesh.normals = new[] {
+            Vector3.back, Vector3.back, Vector3.back, Vector3.back,
+            Vector3.forward, Vector3.forward, Vector3.forward, Vector3.forward,
+        };
+        remotePaperdollMesh.uv = remotePaperdollFlipped ? PaperdollFlippedUV : PaperdollUV;
+        remotePaperdollMesh.triangles = new[] { 0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6 };
+        remotePaperdollMesh.RecalculateBounds();
+    }
+
+    void SetRemotePaperdollFlip(bool flipped)
+    {
+        if (remotePaperdollMesh == null || remotePaperdollFlipped == flipped) return;
+        remotePaperdollFlipped = flipped;
+        remotePaperdollMesh.uv = flipped ? PaperdollFlippedUV : PaperdollUV;
     }
 
     void BuildRemotePaperdoll(PaperdollVisualSnapshot snapshot)
@@ -1485,25 +1647,33 @@ public class PlayerAssets : NetworkBehaviour
             copy.SetPixels32(paperdollPixels);
             copy.filterMode = DaggerfallUI.Instance != null ? DaggerfallUI.Instance.GlobalFilterMode : FilterMode.Point;
             copy.Apply();
+            if (remotePaperdollTexture != null) Destroy(remotePaperdollTexture);
+            remotePaperdollTexture = copy;
             if (remotePaperdollObject == null)
             {
+                Shader billboardShader = Shader.Find("Daggerfall/Billboard");
+                if (billboardShader == null || !billboardShader.isSupported)
+                    throw new InvalidOperationException("DFU billboard shader is unavailable.");
                 remotePaperdollObject = new GameObject("MP Paperdoll (visual only)");
+                remotePaperdollObject.SetActive(false);
                 remotePaperdollObject.transform.SetParent(transform, false);
                 paperdollCurrentFootY = paperdollCrouching
                     ? PaperdollCrouchingFootY : PaperdollStandingFootY;
                 remotePaperdollObject.transform.localScale = Vector3.one;
                 remotePaperdollObject.transform.localPosition = new Vector3(0f, paperdollCurrentFootY, 0f);
-                remotePaperdollRenderer = remotePaperdollObject.AddComponent<SpriteRenderer>();
+                MeshFilter filter = remotePaperdollObject.AddComponent<MeshFilter>();
+                remotePaperdollMesh = new Mesh { name = "MP Paperdoll Mesh" };
+                filter.sharedMesh = remotePaperdollMesh;
+                remotePaperdollRenderer = remotePaperdollObject.AddComponent<MeshRenderer>();
+                remotePaperdollMaterial = new Material(billboardShader) { name = "MP Paperdoll Billboard" };
+                remotePaperdollRenderer.sharedMaterial = remotePaperdollMaterial;
+                remotePaperdollRenderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
                 remotePaperdollRenderer.sortingOrder = 0;
+                remotePaperdollFlipped = false;
                 // No collider, Rigidbody, NetworkIdentity or gameplay component.
             }
-            if (remotePaperdollSprite != null) Destroy(remotePaperdollSprite);
-            if (remotePaperdollTexture != null) Destroy(remotePaperdollTexture);
-            remotePaperdollTexture = copy;
-            remotePaperdollSprite = Sprite.Create(copy,
-                new Rect(0, 0, copy.width, copy.height),
-                new Vector2(0.5f, footPivotY), copy.height / PaperdollWorldHeight);
-            remotePaperdollRenderer.sprite = remotePaperdollSprite;
+            UpdateRemotePaperdollMesh(copy.width, copy.height, footPivotY);
+            remotePaperdollMaterial.mainTexture = remotePaperdollTexture;
             displayedPaperdollRevision = snapshot.revision;
         }
         catch (Exception e)
@@ -1518,12 +1688,15 @@ public class PlayerAssets : NetworkBehaviour
     void ReleasePaperdollPresentation()
     {
         if (remotePaperdollObject != null) Destroy(remotePaperdollObject);
-        if (remotePaperdollSprite != null) Destroy(remotePaperdollSprite);
+        if (remotePaperdollMesh != null) Destroy(remotePaperdollMesh);
+        if (remotePaperdollMaterial != null) Destroy(remotePaperdollMaterial);
         if (remotePaperdollTexture != null) Destroy(remotePaperdollTexture);
         remotePaperdollObject = null;
         remotePaperdollRenderer = null;
-        remotePaperdollSprite = null;
+        remotePaperdollMesh = null;
+        remotePaperdollMaterial = null;
         remotePaperdollTexture = null;
+        remotePaperdollFlipped = false;
     }
 
     void OnDestroy()

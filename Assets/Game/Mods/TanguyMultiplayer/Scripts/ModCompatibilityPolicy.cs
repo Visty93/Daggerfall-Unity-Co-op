@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Text;
 using UnityEngine;
 using DaggerfallWorkshop.Game.Utility.ModSupport;
 
@@ -11,7 +12,7 @@ public sealed class ModCompatibilityPolicy
 {
     public int schemaVersion = 1;
     public string mode = "relaxed"; // relaxed | approved | exact
-    public bool matchVersions = true;
+    public bool matchVersions = true; // Legacy serialized setting; required/exact versions are always enforced.
     public bool matchLoadOrder = false;
     public ModRule[] rules = new ModRule[0];
 
@@ -37,9 +38,15 @@ public sealed class ModCompatibilityPolicy
     static bool ValidGuid(string s) { return !string.IsNullOrEmpty(s) && Normalize(s) != "invalid"; }
 
     [Serializable]
-    public sealed class Manifest
+    public class Manifest
     {
         public ModDescriptor[] mods;
+    }
+
+    [Serializable]
+    public sealed class ManifestWithRoster : Manifest
+    {
+        public bool playerRoster;
     }
 
     // This is the disk inventory for the external native server manager, not a
@@ -180,7 +187,14 @@ public sealed class ModCompatibilityPolicy
 
     static string Label(ModDescriptor m) { return string.IsNullOrEmpty(m.fileName) ? m.guid : m.fileName; }
 
-    // Returns a readable admission reason; null means accepted. Never runs client-side code.
+    static void AppendLoadOrder(StringBuilder report, string heading, List<ModDescriptor> mods)
+    {
+        report.Append('\n').Append(heading).Append('\n');
+        for (int i = 0; i < mods.Count; i++)
+            report.Append("  ").Append(i + 1).Append(". ").Append(Label(mods[i])).Append('\n');
+    }
+
+    // Pure policy evaluation shared by browser preview and server admission. Null means accepted.
     public string Check(ModDescriptor[] serverMods, ModDescriptor[] clientMods)
     {
         Validate();
@@ -192,6 +206,9 @@ public sealed class ModCompatibilityPolicy
                 (mod.version ?? "").Length > 128 ||
                 (string.IsNullOrWhiteSpace(mod.fileName) && string.IsNullOrWhiteSpace(mod.guid)))
                 return "Invalid mod entry in client manifest.";
+        for (int i = 0; i < clientMods.Length; i++)
+            for (int j = 0; j < i; j++)
+                if (SameMod(clientMods[i], clientMods[j])) return "Duplicate mod in client manifest: " + Label(clientMods[i]);
         var errors = new List<string>();
         var required = new List<ModDescriptor>();
         if (mode == "exact")
@@ -215,16 +232,14 @@ public sealed class ModCompatibilityPolicy
             {
                 if (!SameMod(req, cm)) continue;
                 found = true;
-                if (matchVersions)
-                {
-                    if (string.IsNullOrWhiteSpace(req.version))
-                        errors.Add("Cannot verify required mod version: " + Label(req) +
-                            " (server metadata missing; disable version matching or provide its version)");
-                    else if (string.IsNullOrWhiteSpace(cm.version))
-                        errors.Add("Cannot verify required mod version: " + Label(req) + " (client metadata missing)");
-                    else if (!string.Equals(req.version, cm.version, StringComparison.OrdinalIgnoreCase))
-                        errors.Add("Wrong version: " + Label(req) + " (server " + req.version + ", client " + cm.version + ")");
-                }
+                // Required mods always require the exact version, in every global mode.
+                if (string.IsNullOrWhiteSpace(req.version))
+                    errors.Add("Cannot verify required mod version: " + Label(req) +
+                        " (server metadata missing; provide its exact version)");
+                else if (string.IsNullOrWhiteSpace(cm.version))
+                    errors.Add("Cannot verify required mod version: " + Label(req) + " (client metadata missing)");
+                else if (!string.Equals(req.version, cm.version, StringComparison.OrdinalIgnoreCase))
+                    errors.Add("Wrong version: " + Label(req) + " (server " + req.version + ", client " + cm.version + ")");
                 break;
             }
             if (!found) errors.Add("Missing required: " + Label(req));
@@ -260,16 +275,19 @@ public sealed class ModCompatibilityPolicy
                 for (int i = 0; i < required.Count; i++)
                     if (!SameMod(serverOrdered[i], clientOrdered[i]))
                     {
-                        errors.Add("Required-mod load order differs from server.");
+                        var report = new StringBuilder("Required-mod load order differs from server.\n");
+                        AppendLoadOrder(report, "Server's required mod order (top to bottom):", serverOrdered);
+                        AppendLoadOrder(report, "Your current order for these mods (top to bottom):", clientOrdered);
+                        errors.Add(report.ToString().TrimEnd());
                         break;
                     }
             }
             // For required mods not enabled on the server, order is unknowable and not enforced.
         }
         if (errors.Count == 0) return null;
-        int show = errors.Count;
-        var message = "Mod compatibility failed (" + errors.Count + " issue(s)):\n";
-        for (int i = 0; i < show; i++) message += "- " + errors[i] + "\n";
-        return message.TrimEnd();
+        var message = new StringBuilder("Mod compatibility failed (" + errors.Count + " issue(s)):\n");
+        foreach (var error in errors)
+            message.Append("- ").Append(error).Append('\n');
+        return message.ToString().TrimEnd();
     }
 }

@@ -1377,12 +1377,13 @@ private static readonly Dictionary<uint, float> playerGuardSpawnCooldowns = new 
     // Player spell cast cosmetics
     //
     // This is visual/audio only. It does not apply damage, healing, or effects.
-    // Every local player cast reports element + target type + aim direction so
-    // observers can see a visual-only missile/sparkle from the remote shell.
+    // Every local player cast reports element + target type + aim direction and
+    // camera height relative to the synced player root. Only ranged visual
+    // missiles use the camera height; other cast effects retain their old origin.
     // ─────────────────────────────────────────────────────────────────────────────
 
     [Command(requiresAuthority = false)]
-    public void CmdReportPlayerSpellCastVisual(int elementTypeInt, int targetTypeInt, Vector3 aimDirection, int castSoundID, NetworkConnectionToClient sender = null)
+    public void CmdReportPlayerSpellCastVisual(int elementTypeInt, int targetTypeInt, Vector3 aimDirection, int castSoundID, float cameraHeightOffset, NetworkConnectionToClient sender = null)
     {
         if (!isServer)
             return;
@@ -1397,11 +1398,16 @@ private static readonly Dictionary<uint, float> playerGuardSpawnCooldowns = new 
         if (aimDirection == Vector3.zero)
             aimDirection = Vector3.forward;
 
-        RpcPlayPlayerSpellCastVisual(sourceNetId, elementTypeInt, targetTypeInt, aimDirection.normalized, castSoundID);
+        // Reject implausible/non-finite offsets from cosmetic client reports.
+        // NaN means unavailable; observers will keep the original estimated origin.
+        if (!(Mathf.Abs(cameraHeightOffset) <= 5f))
+            cameraHeightOffset = float.NaN;
+
+        RpcPlayPlayerSpellCastVisual(sourceNetId, elementTypeInt, targetTypeInt, aimDirection.normalized, castSoundID, cameraHeightOffset);
     }
 
     [ClientRpc]
-    private void RpcPlayPlayerSpellCastVisual(uint sourcePlayerNetId, int elementTypeInt, int targetTypeInt, Vector3 aimDirection, int castSoundID)
+    private void RpcPlayPlayerSpellCastVisual(uint sourcePlayerNetId, int elementTypeInt, int targetTypeInt, Vector3 aimDirection, int castSoundID, float cameraHeightOffset)
     {
         uint localNetId = GetLocalPlayerNetIdSafe();
 
@@ -1447,7 +1453,14 @@ private static readonly Dictionary<uint, float> playerGuardSpawnCooldowns = new 
                     missile.VisualOnly = true;
                     missile.TargetType = targetType;
                     missile.ElementType = elementType;
-                    missile.CustomAimPosition = visualOrigin;
+                    // The network root mirrors PlayerObject.position, including crouch
+                    // height. Reconstruct the caster's actual camera Y, not the
+                    // fixed remote controller's centre + height / 8 estimate.
+                    // Keep the existing horizontal origin and aim direction.
+                    Vector3 missileOrigin = visualOrigin;
+                    if (Mathf.Abs(cameraHeightOffset) <= 5f)
+                        missileOrigin.y = sourceObject.transform.position.y + cameraHeightOffset;
+                    missile.CustomAimPosition = missileOrigin;
                     missile.CustomAimDirection = direction;
                     return;
                 }
