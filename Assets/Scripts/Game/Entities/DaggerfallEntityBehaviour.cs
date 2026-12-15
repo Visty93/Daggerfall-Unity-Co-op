@@ -278,7 +278,7 @@ private static IEnumerator DestroyNetworkEnemyAfterCorpseGrace(GameObject enemyO
     yield return null;
 
     float startTime = Time.time;
-    const float maxWait = 0.5f;
+    const float maxWait = 5.0f;
 
     while (enemyObject != null && Time.time - startTime < maxWait)
     {
@@ -757,7 +757,13 @@ public void SyncHealth(int newHealth)
                     EnemyMotor enemyMotor = transform.GetComponent<EnemyMotor>();
                     if (enemyMotor)
                     {
-                        if (!enemyMotor.IsHostile)
+                        // MP crime guards recruit nearby managed city guards against
+                        // their actual attacker through the existing motor callback.
+                        // Keep vanilla area-wide hostility for every other enemy and SP.
+                        var setup = GetComponent<SetupDemoEnemy>();
+                        bool managedCityGuard = (NetworkClient.active || NetworkServer.active) &&
+                            setup != null && setup.IsManagedCityGuard;
+                        if (!enemyMotor.IsHostile && !managedCityGuard)
                         {
                             GameManager.Instance.MakeEnemiesHostile();
                         }

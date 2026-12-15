@@ -594,6 +594,7 @@ public class DoorsCatcher : NetworkBehaviour
         int currentLockValue,
         bool replayLinkedAction)
     {
+        if (!global::MultiplayerPropertyManager.MatchesRemote(netId)) return;
         DaggerfallActionDoor door = FindDoor(loadID, identifyByAction, originalPosition);
         if (door == null)
         {

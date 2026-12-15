@@ -614,7 +614,7 @@ namespace DaggerfallWorkshop.Game
                     }
                     else
                     {
-                        if (GameManager.Instance.AreEnemiesNearby())
+                        if (GameManager.Instance.AreEnemiesNearbyWithDiagnostics("Fast travel"))
                         {
                             MessageBox(TextManager.Instance.GetLocalizedText("cannotTravelWithEnemiesNearby"));
                         }
@@ -660,7 +660,7 @@ namespace DaggerfallWorkshop.Game
                     }
                     break;
                 case DaggerfallUIMessages.dfuiOpenRestWindow:
-                    if (GameManager.Instance.AreEnemiesNearby(true))
+                    if (GameManager.Instance.AreEnemiesNearbyWithDiagnostics("Start rest", true))
                     {
                         // Raise enemy alert status when monsters nearby
                         GameManager.Instance.PlayerEntity.SetEnemyAlert(true);

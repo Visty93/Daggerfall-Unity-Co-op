@@ -2808,7 +2808,8 @@ Vector3 foundDoorNormal = Vector3.zero;
             if (!start)
             {
                 // Update scene cache from serializable state for exterior->interior transition
-                SaveLoadManager.CacheScene(world.SceneName);
+                if (!global::MultiplayerPropertyManager.IsGuestShip)
+                    SaveLoadManager.CacheScene(world.SceneName);
                 // Explicitly deregister all stateful objects since exterior isn't destroyed
                 SaveLoadManager.DeregisterAllSerializableGameObjects(true);
                 // Clear all stateful objects from world loose object tracking
@@ -3117,7 +3118,7 @@ if (interior.FindClosestEnterMarker(checkPosition, out closestEnterMarkerPositio
             GameObjectHelper.AddQuestResourceObjects(SiteTypes.Building, interior.transform, interior.EntryDoor.buildingKey);
 
             // Update serializable state from scene cache for exterior->interior transition (unless new/load game)
-            if (!start)
+            if (!start && !global::MultiplayerPropertyManager.IsGuest)
                 SaveLoadManager.RestoreCachedScene(interior.name);
 
             // Only arm the compatibility guard when this transition has positively established
@@ -3259,7 +3260,8 @@ if (interior.FindClosestEnterMarker(checkPosition, out closestEnterMarkerPositio
             RaiseOnPreTransitionEvent(TransitionType.ToBuildingExterior);
 
             // Update scene cache from serializable state for interior->exterior transition
-            SaveLoadManager.CacheScene(interior.name);
+            if (!global::MultiplayerPropertyManager.IsGuest)
+                SaveLoadManager.CacheScene(interior.name);
 
             // Find closest exterior door and position player outside of it.
             // If the interior was shifted down for multiplayer, compare against the exterior
@@ -3282,7 +3284,8 @@ if (interior.FindClosestEnterMarker(checkPosition, out closestEnterMarkerPositio
             factionID = 0;
 
             // Update serializable state from scene cache for interior->exterior transition
-            SaveLoadManager.RestoreCachedScene(world.SceneName);
+            if (!global::MultiplayerPropertyManager.IsGuestShip)
+                SaveLoadManager.RestoreCachedScene(world.SceneName);
 
             // Fire event
             RaiseOnTransitionExteriorEvent();

@@ -40,6 +40,18 @@ public class OptionsMultiplayer : MonoBehaviour
                 !allowClientConsoleCommands;
         }
     }
+    // A server which permits console commands must not reset SP cheats just because
+    // its initial policy packet has not arrived yet.
+    public static bool ClientConsoleCheatResetRequired
+    {
+        get
+        {
+            return !Mirror.NetworkServer.active && Mirror.NetworkClient.active &&
+                remoteConsolePolicyReceived && Mirror.NetworkClient.connection != null &&
+                object.ReferenceEquals(remoteConsolePolicyConnection, Mirror.NetworkClient.connection) &&
+                !allowClientConsoleCommands;
+        }
+    }
     public static int reviveHoldSeconds = 5;
     public static int manualRespawnSeconds = 10;
     public static int reviveHealthPercent = 30;

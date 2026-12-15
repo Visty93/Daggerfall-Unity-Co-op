@@ -113,6 +113,39 @@ namespace DaggerfallWorkshop.Game.Serialization
             sceneDataCache.Remove(sceneName);
         }
 
+        public bool ApplyCachedPropertyInventory(string sceneName, ulong loadID, ItemData_v1[] items,
+            int archive, int record, int image)
+        {
+            if (loadID == 0 || string.IsNullOrEmpty(sceneName) || !permanentScenes.Contains(sceneName)) return false;
+            List<object[]> scene;
+            if (!sceneDataCache.TryGetValue(sceneName, out scene) || scene == null)
+            {
+                scene = new List<object[]>(numStatefulGameObjectTypes);
+                scene.Insert((int)StatefulGameObjectTypes.LootContainer, new LootContainerData_v1[0]);
+                scene.Insert((int)StatefulGameObjectTypes.ActionDoor, new ActionDoorData_v1[0]);
+                scene.Insert((int)StatefulGameObjectTypes.ActionObject, new object[0]);
+                scene.Insert((int)StatefulGameObjectTypes.Enemy, new object[0]);
+                sceneDataCache[sceneName] = scene;
+            }
+            var containers = new List<LootContainerData_v1>((LootContainerData_v1[])scene[(int)StatefulGameObjectTypes.LootContainer]);
+            var container = containers.Find(x => x != null && x.loadID == loadID);
+            if (container == null)
+            {
+                container = new LootContainerData_v1
+                {
+                    loadID = loadID, containerType = LootContainerTypes.HouseContainers,
+                    worldContext = WorldContext.Interior, containerImage = (InventoryContainerImages)image,
+                    textureArchive = archive, textureRecord = record,
+                };
+                containers.Add(container);
+            }
+            if (container.containerType != LootContainerTypes.HouseContainers) return false;
+            container.items = items;
+            container.stockedDate = 1;
+            scene[(int)StatefulGameObjectTypes.LootContainer] = containers.ToArray();
+            return true;
+        }
+
         public void ClearSceneCache(bool start = true)
         {
             Debug.Log("Clearing scene cache. start=" + start);

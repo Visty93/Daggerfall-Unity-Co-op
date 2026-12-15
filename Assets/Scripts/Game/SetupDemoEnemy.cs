@@ -4,6 +4,9 @@ using System.Collections.Generic;
 using DaggerfallWorkshop.Utility;
 using DaggerfallWorkshop.Game.Entity;
 using Mirror;
+using DaggerfallConnect;
+using DaggerfallWorkshop.Game.Formulas;
+using DaggerfallWorkshop.Game.Questing;
 
 namespace DaggerfallWorkshop.Game
 {
@@ -598,6 +601,7 @@ namespace DaggerfallWorkshop.Game
 
         void OnDestroy()
         {
+            if (ShouldLogGuardState) LogGuardState("local-destroy");
             // Host/server destroys are already authoritative and Mirror propagates them.
             // This relay is only for a pure client whose local mod directly destroys
             // an externally supplied foe that originated from that same client.
@@ -724,6 +728,237 @@ namespace DaggerfallWorkshop.Game
             enemy.Team = team;
         }
         [SyncVar] public byte ClassicSpawnDistanceType = 0;
+
+        // Server-authored city-watch encounter membership. Empty means this enemy
+        // is not part of the MP crime guard system; "|" is a retained passive guard.
+        // Delimited player netIds are independent of the guard's simulation owner.
+        [SyncVar(hook = nameof(OnGuardTargetsChanged))]
+        private string guardTargets = string.Empty;
+        public bool IsManagedCityGuard => !string.IsNullOrEmpty(guardTargets);
+        public bool HasGuardTargets => IsManagedCityGuard && guardTargets.Length > 1;
+        public uint GuardMembershipRevision { get; private set; }
+        // Etiquette success is not a resolved encounter. Retain the guard until
+        // that player's court/respawn resolution (or disconnect) clears it.
+        public bool CanRetireGuardEncounter => IsManagedCityGuard && !HasGuardTargets &&
+            pacifiedGuardPlayers.Count == 0 && !SyncedMotorIsHostile;
+
+        // Rev8 diagnostics only. Include CityWatch copies before their managed
+        // membership SyncVar arrives, so initialization ordering is visible.
+        private uint guardDiagnosticNetId;
+        public bool ShouldLogGuardState => (NetworkClient.active || NetworkServer.active) &&
+            (IsManagedCityGuard || EnemyType == MobileTypes.Knight_CityWatch);
+
+        public void LogGuardState(string phase, string detail = "")
+        {
+            if (!ShouldLogGuardState) return;
+            if (netId != 0) guardDiagnosticNetId = netId;
+            var motor = GetComponent<EnemyMotor>();
+            var behaviour = GetComponent<DaggerfallEntityBehaviour>();
+            var enemy = behaviour != null ? behaviour.Entity as EnemyEntity : null;
+            var senses = GetComponent<EnemySenses>();
+            var world = GetComponent<EnemyWorldPosition>();
+            var localIdentity = NetworkClient.active ? NetworkClient.localPlayer : null;
+            var owner = isServer && netIdentity != null ? netIdentity.connectionToClient : null;
+            Debug.Log($"[GUARDS][State] phase={phase} guard={guardDiagnosticNetId} instance={GetInstanceID()} frame={Time.frameCount} server={isServer} client={isClient} authority={hasAuthority} localPlayer={(localIdentity != null ? localIdentity.netId.ToString() : "none")} ownerConn={(owner != null ? owner.connectionId.ToString() : "none")} requester={(world != null ? world.requesterNetId.ToString() : "none")} managed={IsManagedCityGuard} targets='{guardTargets}' synced={SyncedMotorIsHostile} motor={(motor != null ? motor.IsHostile.ToString() : "none")} reaction={EnemyReaction} entityReaction={(enemy != null ? enemy.MobileEnemy.Reactions.ToString() : "none")} hp={(enemy != null ? enemy.CurrentHealth.ToString() : "none")} targetNetId={(senses != null ? senses.targetNetId.ToString() : "none")} initialSettings={receivedInitialServerSettings} pendingOwnerChange={hasPendingOwnerHostilityBeforeInitialSettings} pendingOwnerValue={pendingOwnerHostilityBeforeInitialSettings} {detail}");
+        }
+
+        private EnemyMotor guardMotor;
+        public bool HasGuardTarget(uint playerId)
+        {
+            return IsManagedCityGuard && guardTargets.Contains(GuardHostility.PlayerToken(playerId));
+        }
+
+        public bool IsGuardHostileTo(uint playerId)
+        {
+            if (!HasGuardTarget(playerId)) return false;
+            if (guardMotor == null) guardMotor = GetComponent<EnemyMotor>();
+            return guardMotor != null ? guardMotor.IsHostile : SyncedMotorIsHostile;
+        }
+
+        [Server]
+        public void ServerAddGuardTarget(uint playerId, string reason = "unspecified")
+        {
+            pacifiedGuardPlayers.Remove(playerId);
+            string previous = guardTargets;
+            if (!IsManagedCityGuard) guardTargets = "|";
+            if (!HasGuardTarget(playerId))
+                guardTargets += GuardHostility.PlayerToken(playerId).Substring(1);
+            // A new crime or direct provocation can awaken an existing passive guard.
+            // Do not force this value every frame: normal mod/DFU hostility writes
+            // retain the original synchronization path.
+            if (previous != guardTargets || !IsGuardHostileTo(playerId) || !SyncedMotorIsHostile)
+            {
+                GuardMembershipRevision++;
+                Debug.Log($"[GUARDS][Membership] add player={playerId} guard={netId} reason={reason} old={previous} new={guardTargets}");
+                SetGuardHostility(true);
+                RefreshGuardTargetSelection();
+            }
+        }
+
+        [Server]
+        public void ServerRemoveGuardTarget(uint playerId)
+        {
+            pacifiedGuardPlayers.Remove(playerId);
+            guardPacificationAttempts.Remove(playerId);
+            guardPacificationPending.Remove(playerId);
+            if (!HasGuardTarget(playerId)) return;
+            string previous = guardTargets;
+            guardTargets = guardTargets.Replace(GuardHostility.PlayerToken(playerId), "|");
+            GuardMembershipRevision++;
+            Debug.Log($"[GUARDS][Membership] remove player={playerId} guard={netId} old={previous} new={guardTargets}");
+            // A remaining target is not a reason to override a mod's passive state.
+            if (!HasGuardTargets) SetGuardHostility(false);
+            RefreshGuardTargetSelection();
+        }
+
+        [Server]
+        private void SetGuardHostility(bool hostile)
+        {
+            SyncedMotorIsHostile = hostile;
+            ApplyHostilityStateLocally(hostile, "city-watch-targets", false);
+            LogGuardState("server-membership-applied");
+            Debug.Log($"[GUARDS][Targets] guard={netId} targets={guardTargets} hostile={hostile}");
+        }
+
+        void OnGuardTargetsChanged(string previous, string current)
+        {
+            if (ShouldLogGuardState) LogGuardState("membership-hook", $"old='{previous}' new='{current}'");
+            if (!isServer && IsManagedCityGuard) RefreshGuardTargetSelection();
+        }
+
+        void RefreshGuardTargetSelection()
+        {
+            // A changed target list invalidates local request deduplication. The
+            // server still guarantees only one language attempt per membership.
+            guardPacificationRequested.Clear();
+            var senses = GetComponent<EnemySenses>();
+            if (senses != null) senses.RefreshGuardTargets();
+        }
+
+        // Server-only: a wave/reinforcement must not immediately undo a language
+        // success. An actual attack, court resolution or full respawn resets it.
+        private readonly HashSet<uint> pacifiedGuardPlayers = new HashSet<uint>();
+        public bool WasGuardPacifiedBy(uint playerId) => pacifiedGuardPlayers.Contains(playerId);
+
+        [Server]
+        private void ServerPacifyGuardTarget(uint playerId)
+        {
+            ServerRemoveGuardTarget(playerId);
+            pacifiedGuardPlayers.Add(playerId);
+        }
+
+        private readonly HashSet<uint> guardPacificationRequested = new HashSet<uint>();
+        private readonly HashSet<uint> guardPacificationAttempts = new HashSet<uint>();
+        private readonly Dictionary<uint, uint> guardPacificationPending = new Dictionary<uint, uint>();
+        private uint nextGuardPacificationTicket;
+
+        // Invoked only by the existing simulator's actual detection path. The
+        // target's own client evaluates the unmodified DFU formula and skills.
+        public void RequestGuardPacification(PlayerMultiplayer target)
+        {
+            if (target == null || !IsGuardHostileTo(target.netId) ||
+                !guardPacificationRequested.Add(target.netId)) return;
+            if (isServer) ServerRequestGuardPacification(target);
+            else if (isClient && hasAuthority) CmdRequestGuardPacification(target.netId);
+        }
+
+        [Command(requiresAuthority = true)]
+        private void CmdRequestGuardPacification(uint playerId, NetworkConnectionToClient sender = null)
+        {
+            if (!IsManagedCityGuard || sender == null || netIdentity.connectionToClient != sender) return;
+            NetworkIdentity identity;
+            PlayerMultiplayer target = NetworkServer.spawned.TryGetValue(playerId, out identity) && identity != null
+                ? identity.GetComponent<PlayerMultiplayer>() : null;
+            if (target == null)
+            {
+                var local = PlayerMultiplayer.GetLocalPlayer();
+                if (local != null && local.netId == playerId) target = local;
+            }
+            ServerRequestGuardPacification(target);
+        }
+
+        [Server]
+        private void ServerRequestGuardPacification(PlayerMultiplayer target)
+        {
+            if (target == null || !IsGuardHostileTo(target.netId) ||
+                target.LifeState != PlayerMultiplayer.MultiplayerLifeState.Alive ||
+                !GuardHostility.SharesGuardLocation(this, target) ||
+                GetComponent<QuestResourceBehaviour>() != null ||
+                !guardPacificationAttempts.Add(target.netId)) return;
+            if (target.isLocalPlayer && NetworkClient.active)
+            {
+                if (TryLocalGuardPacification()) ServerPacifyGuardTarget(target.netId);
+                return;
+            }
+            if (target.connectionToClient == null) return;
+            uint ticket = ++nextGuardPacificationTicket;
+            guardPacificationPending[target.netId] = ticket;
+            TargetTryGuardPacification(target.connectionToClient, ticket);
+        }
+
+        [TargetRpc]
+        private void TargetTryGuardPacification(NetworkConnection connection, uint ticket)
+        {
+            bool success = TryLocalGuardPacification();
+            CmdReportGuardPacification(ticket, success);
+        }
+
+        [Command(requiresAuthority = false)]
+        private void CmdReportGuardPacification(uint ticket, bool success, NetworkConnectionToClient sender = null)
+        {
+            if (!IsManagedCityGuard || sender == null || sender.identity == null) return;
+            var target = sender.identity.GetComponent<PlayerMultiplayer>();
+            if (target == null || !guardPacificationPending.TryGetValue(target.netId, out uint pending) || pending != ticket) return;
+            guardPacificationPending.Remove(target.netId);
+            if (success && HasGuardTarget(target.netId)) ServerPacifyGuardTarget(target.netId);
+        }
+
+        private bool TryLocalGuardPacification()
+        {
+            var behaviour = GetComponent<DaggerfallEntityBehaviour>();
+            var enemy = behaviour != null ? behaviour.Entity as EnemyEntity : null;
+            var player = GameManager.Instance.PlayerEntity;
+            if (enemy == null || player == null || GetComponent<QuestResourceBehaviour>() != null) return false;
+            DFCareer.Skills languageSkill = enemy.GetLanguageSkill();
+            if (languageSkill == DFCareer.Skills.None) return false;
+            if (FormulaHelper.CalculateEnemyPacification(player, languageSkill))
+            {
+                var enemyName = TextManager.Instance.GetLocalizedEnemyName(enemy.MobileEnemy.ID);
+                var languageSkillName = DaggerfallUnity.Instance.TextProvider.GetSkillName(languageSkill);
+                DaggerfallUI.AddHUDText(TextManager.Instance.GetLocalizedText("languagePacified").Replace("%e", enemyName).Replace("%s", languageSkillName), 5);
+                player.TallySkill(languageSkill, 3);
+                return true;
+            }
+            if (languageSkill != DFCareer.Skills.Etiquette && languageSkill != DFCareer.Skills.Streetwise)
+                player.TallySkill(languageSkill, 1);
+            return false;
+        }
+
+        private float nextGuardProvocationReport;
+
+        public void ReportGuardProvocation(DaggerfallEntityBehaviour attacker)
+        {
+            if (!IsManagedCityGuard || attacker == null) return;
+            PlayerMultiplayer player = GuardHostility.ResolvePlayer(attacker);
+            if (player == null) return;
+            // Even if this guard already targets the attacker, nearby guards may
+            // have arrived since the previous attack and should be able to join.
+            if (isServer) GuardHostility.ServerProvokeNearbyGuards(this, player);
+            else if (isClient && player.isLocalPlayer && Time.unscaledTime >= nextGuardProvocationReport)
+            {
+                nextGuardProvocationReport = Time.unscaledTime + 0.25f;
+                CmdProvokeCityGuard();
+            }
+        }
+
+        [Command(requiresAuthority = false)]
+        void CmdProvokeCityGuard(NetworkConnectionToClient sender = null)
+        {
+            if (!IsManagedCityGuard || sender == null || sender.identity == null) return;
+            var player = sender.identity.GetComponent<PlayerMultiplayer>();
+            // Actual attack is local in DFU; accept the sender's own provocation only.
+            GuardHostility.ServerProvokeNearbyGuards(this, player);
+        }
 
 // Live hostility sync + inspector/debug visibility
 [SyncVar(hook = nameof(OnSyncedHostilityChanged))]
@@ -854,6 +1089,7 @@ private void ApplySyncedSpawnHealthAsMax(int authoritativeHealth, string reason)
 
 private void OnSyncedHostilityChanged(bool oldValue, bool newValue)
 {
+    if (ShouldLogGuardState) LogGuardState("hostility-hook", $"old={oldValue} new={newValue}");
     // The server already owns/applies its live EnemyMotor state. The hook is for
     // pure client copies consuming the server-published state; applying it again
     // on a listen host can incorrectly retarget a remote-owned enemy to the host.
@@ -866,10 +1102,13 @@ private void OnSyncedHostilityChanged(bool oldValue, bool newValue)
 
 private void ApplyHostilityStateLocally(bool makeHostile, string reason, bool assignLocalPlayerAsAttacker = true)
 {
+    if (IsManagedCityGuard)
+        assignLocalPlayerAsAttacker = false;
     EnemyMotor motor = GetComponent<EnemyMotor>();
     if (motor == null)
         return;
 
+    if (ShouldLogGuardState) LogGuardState("apply-hostility-before", $"reason={reason} requested={makeHostile}");
     suppressLocalHostilityReport = true;
     try
     {
@@ -889,6 +1128,11 @@ private void ApplyHostilityStateLocally(bool makeHostile, string reason, bool as
         }
 
         ApplyBackingHostilityReaction(makeHostile);
+        if (IsManagedCityGuard && !makeHostile)
+        {
+            var senses = GetComponent<EnemySenses>();
+            if (senses != null) senses.RefreshGuardTargets();
+        }
 
         LastAppliedMotorIsHostile = motor.IsHostile;
         CurrentMotorIsHostile = motor.IsHostile;
@@ -900,6 +1144,7 @@ private void ApplyHostilityStateLocally(bool makeHostile, string reason, bool as
         lastObservedIsHostile = motor != null && motor.IsHostile;
         nextAllowedHostilityReportTime = Time.time + 0.15f;
     }
+    if (ShouldLogGuardState) LogGuardState("apply-hostility-after", $"reason={reason} requested={makeHostile}");
 }
 
 private void ApplyBackingHostilityReaction(bool makeHostile)
@@ -931,6 +1176,7 @@ private IEnumerator InitHostilitySyncState()
         EnemyMotor motor = GetComponent<EnemyMotor>();
         if (motor != null)
         {
+            if (ShouldLogGuardState) LogGuardState("init-hostility-before");
             CurrentMotorIsHostile = motor.IsHostile;
             lastObservedIsHostile = motor.IsHostile;
 
@@ -945,6 +1191,7 @@ private IEnumerator InitHostilitySyncState()
             {
                 ApplyHostilityStateLocally(SyncedMotorIsHostile, "init");
             }
+            if (ShouldLogGuardState) LogGuardState("init-hostility-after");
             yield break;
         }
 
@@ -971,6 +1218,7 @@ private void CmdReportHostilityState(bool isHostile, NetworkConnectionToClient s
     // Apply the accepted state to the server motor and its backing reaction before
     // publishing the SyncVar. Otherwise Update() sees the old server motor value and
     // immediately mirrors that stale value back over the owner's report.
+    if (ShouldLogGuardState) LogGuardState("server-received-hostility-report", $"requested={isHostile} senderConn={sender.connectionId} senderPlayer={(sender.identity != null ? sender.identity.netId.ToString() : "none")}");
     ApplyHostilityStateLocally(isHostile, "client-report-server", false);
 
     if (SyncedMotorIsHostile != isHostile)
@@ -978,6 +1226,7 @@ private void CmdReportHostilityState(bool isHostile, NetworkConnectionToClient s
         Debug.Log($"[SetupDemoEnemy][HostilitySync] Client reported change enemy='{gameObject.name}' old={SyncedMotorIsHostile} new={isHostile} sender={sender.connectionId}");
         SyncedMotorIsHostile = isHostile;
     }
+    if (ShouldLogGuardState) LogGuardState("server-received-hostility-report-after");
 }
 
 public void ApplyInitialSyncedHostility(bool isHostile)
@@ -991,6 +1240,7 @@ public void ApplyInitialSyncedHostility(bool isHostile)
         ? pendingOwnerHostilityBeforeInitialSettings
         : syncedState;
 
+    if (ShouldLogGuardState) LogGuardState("initial-settings-hostility", $"rpc={isHostile} selected={stateToApply}");
     SpawnedMotorIsHostile = syncedState;
     ApplyHostilityStateLocally(
         stateToApply,
@@ -1049,6 +1299,7 @@ public bool isDungeonEnemy = false;
             receivedInitialServerSettings = true;
             clientVisualSettingsApplied = true;
             ApplySpawnTeamOverride();
+            if (ShouldLogGuardState) LogGuardState("initial-settings-complete");
         }
 
         // Called immediately before the full settings payload recreates the local
@@ -1071,6 +1322,7 @@ public bool isDungeonEnemy = false;
 
             hasPendingOwnerHostilityBeforeInitialSettings = true;
             pendingOwnerHostilityBeforeInitialSettings = motor.IsHostile;
+            if (ShouldLogGuardState) LogGuardState("capture-pre-settings-owner-change");
             Debug.Log($"[SetupDemoEnemy][HostilitySync] Preserved pre-settings owner change enemy='{gameObject.name}' old={lastObservedIsHostile} new={motor.IsHostile}");
         }
 
@@ -1315,6 +1567,7 @@ public override void OnStartServer()
     // For correct initial spawn payloads, prefer calling ServerCaptureAuthoritativeSpawnHealth() before spawn.
     ServerCaptureAuthoritativeSpawnHealth();
 
+    if (ShouldLogGuardState) LogGuardState("server-start");
     StartCoroutine(InitHostilitySyncState());
     StartCoroutine(ServerSendOneShotSpawnHealthRepair());
 }
@@ -1325,6 +1578,8 @@ public override void OnStartServer()
 public override void OnStartClient()
 {
     base.OnStartClient();
+    if (ShouldLogGuardState) LogGuardState("client-start");
+    if (IsManagedCityGuard && !isServer) ApplyHostilityStateLocally(SyncedMotorIsHostile, "city-watch-start", false);
     CacheExternalLifecycleIdentity();
     ApplyExternalSpawnDisplayName();
 
@@ -1613,6 +1868,7 @@ private IEnumerator WaitForDungeon()
                 if (SyncedMotorIsHostile != motor.IsHostile)
                 {
                     Debug.Log($"[SetupDemoEnemy][HostilitySync] Server mirror enemy='{gameObject.name}' old={SyncedMotorIsHostile} new={motor.IsHostile}");
+                    if (ShouldLogGuardState) LogGuardState("server-mirror", $"requested={motor.IsHostile}");
                     ApplyBackingHostilityReaction(motor.IsHostile);
                     SyncedMotorIsHostile = motor.IsHostile;
                 }
@@ -1645,6 +1901,7 @@ private IEnumerator WaitForDungeon()
 
                     Debug.Log($"[SetupDemoEnemy][HostilitySync] Client local change enemy='{gameObject.name}' old={lastObservedIsHostile} new={motor.IsHostile}");
                     lastObservedIsHostile = motor.IsHostile;
+                    if (ShouldLogGuardState) LogGuardState("client-send-hostility-report", $"requested={motor.IsHostile}");
                     CmdReportHostilityState(motor.IsHostile);
                 }
             }
@@ -1859,14 +2116,16 @@ private IEnumerator WaitForDungeon()
 public void ApplyEnemySettings(MobileTypes enemyType, MobileReactions enemyReaction, MobileGender gender, byte classicSpawnDistanceType = 0, bool alliedToPlayer = false)
 {
     EnemyType = enemyType;
-    EnemyReaction = enemyReaction;
+    EnemyReaction = IsManagedCityGuard ? (SyncedMotorIsHostile ? MobileReactions.Hostile : MobileReactions.Passive) : enemyReaction;
     EnemyGender = gender;
     ClassicSpawnDistanceType = classicSpawnDistanceType;
     AlliedToPlayer = alliedToPlayer;
 
     Debug.Log($"[ApplyEnemySettings] Applied settings: Type={enemyType}, Reaction={enemyReaction}, Gender={gender}, AlliedToPlayer={alliedToPlayer}, SpawnScalingLevel={SpawnScalingLevel}");
 
+    if (ShouldLogGuardState) LogGuardState("apply-enemy-settings-before", $"requestedReaction={enemyReaction}");
     ApplyEnemySettings(gender);
+    if (ShouldLogGuardState) LogGuardState("apply-enemy-settings-after", $"requestedReaction={enemyReaction}");
 }
 
 // Multiplayer-only extension used by host-authored quest/dungeon foe spawning.

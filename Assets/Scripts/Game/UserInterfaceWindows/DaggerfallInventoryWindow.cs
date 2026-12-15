@@ -1356,6 +1356,11 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         private void DropGoldPopup_OnGotUserInput(DaggerfallInputMessageBox sender, string input)
         {
+            if (global::MultiplayerPropertyManager.IsGuest && remoteTargetType == RemoteTargetTypes.Dropped)
+            {
+                DaggerfallUI.AddHUDText("Leave the property before dropping items.");
+                return;
+            }
             // Get player gold count
             int playerGold = GameManager.Instance.PlayerEntity.GoldPieces;
 
@@ -1529,6 +1534,17 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
         protected void TransferItem(DaggerfallUnityItem item, ItemCollection from, ItemCollection to, int? maxAmount = null,
                                     bool blockTransport = false, bool equip = false, bool allowSplitting = true)
         {
+            if (global::MultiplayerPropertyManager.IsGuest && remoteTargetType == RemoteTargetTypes.Dropped &&
+                from == localItems && to == remoteItems)
+            {
+                DaggerfallUI.AddHUDText("Leave the property before dropping items.");
+                return;
+            }
+            if (global::MultiplayerPropertyManager.IsGuest && global::MultiplayerPropertyStorage.IsRegistered(lootTarget) && item.IsQuestItem)
+            {
+                DaggerfallUI.AddHUDText("Quest items cannot be transferred to another player's property.");
+                return;
+            }
             // Block transfer of horse or cart (don't allow putting either in wagon)
             if (blockTransport && item.ItemGroup == ItemGroups.Transportation)
                 return;

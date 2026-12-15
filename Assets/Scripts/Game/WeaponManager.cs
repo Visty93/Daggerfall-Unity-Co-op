@@ -502,6 +502,8 @@ namespace DaggerfallWorkshop.Game
             if (mobileNpc)
             {
                 bool syncedRemovalHandled = false;
+                if (NetworkClient.active)
+                    Debug.Log($"[GUARDS][Convert] mobile weapon hit isGuard={mobileNpc.IsGuard} npc='{mobileNpc.NameNPC}' at={mobileNpc.transform.position}");
 
                 if (!mobileNpc.IsGuard)
                 {
@@ -533,26 +535,32 @@ namespace DaggerfallWorkshop.Game
                 else
                 {
                     playerEntity.CrimeCommitted = PlayerEntity.Crimes.Assault;
-                    GameObject guard = playerEntity.SpawnCityGuard(mobileNpc.transform.position, mobileNpc.transform.forward);
-
-                    // On a pure client SpawnCityGuard() relays the request to the server and
-                    // intentionally returns null. Remove the soft-synced guard shell everywhere,
-                    // play blood, and do not dereference that null local guard.
-                    syncedRemovalHandled = MobileNpcSync.TryReportWeaponMobileNpcRemoval(
-                        mobileNpc,
-                        impactPosition,
-                        false,
-                        guard == null);
-
-                    if (guard == null)
+                    GameObject guard;
+                    if (NetworkClient.active)
                     {
-                        if (!syncedRemovalHandled)
+                        // The server removes the exact NPC only after a successful spawn.
+                        // A pure client does not yet have a local replacement, and a
+                        // rejected request must leave the guard NPC alive.
+                        guard = MobileNpcSync.RequestAttackedGuardConversion(mobileNpc, impactPosition);
+                        if (guard == null) return true;
+                        syncedRemovalHandled = true;
+                    }
+                    else
+                    {
+                        // Preserve the original SP behaviour, including its initial hit.
+                        guard = playerEntity.SpawnCityGuard(mobileNpc.transform.position, mobileNpc.transform.forward);
+                        syncedRemovalHandled = MobileNpcSync.TryReportWeaponMobileNpcRemoval(
+                            mobileNpc, impactPosition, false, guard == null);
+                        if (guard == null)
                         {
-                            MobileNpcSync.ShowMobileNpcBlood(mobileNpc, impactPosition);
-                            if (mobileNpc.Motor)
-                                mobileNpc.Motor.gameObject.SetActive(false);
+                            if (!syncedRemovalHandled)
+                            {
+                                MobileNpcSync.ShowMobileNpcBlood(mobileNpc, impactPosition);
+                                if (mobileNpc.Motor)
+                                    mobileNpc.Motor.gameObject.SetActive(false);
+                            }
+                            return true;
                         }
-                        return true;
                     }
 
                     entityBehaviour = guard.GetComponent<DaggerfallEntityBehaviour>();

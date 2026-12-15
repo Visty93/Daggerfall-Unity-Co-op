@@ -700,11 +700,24 @@ namespace DaggerfallWorkshop.Game
         /// <returns>True if enemies are nearby.</returns>
         public bool AreEnemiesNearby(bool resting = false, bool includingPacified = false)
         {
+            return CheckEnemiesNearby(resting, includingPacified, null);
+        }
+
+        // Only explicit travel/rest checks request diagnostics. Ordinary callers
+        // (including per-frame NPC/player updates) retain the original silent API.
+        public bool AreEnemiesNearbyWithDiagnostics(string context, bool resting = false, bool includingPacified = false)
+        {
+            return CheckEnemiesNearby(resting, includingPacified, context);
+        }
+
+        private bool CheckEnemiesNearby(bool resting, bool includingPacified, string diagnosticContext)
+        {
             const float spawnDistance = 1024 * MeshReader.GlobalScale;
             const float restingDistance = 12f;
 
             bool networkActive = Mirror.NetworkServer.active || Mirror.NetworkClient.active;
             bool areEnemiesNearby = false;
+            bool logBlockers = networkActive && !string.IsNullOrEmpty(diagnosticContext);
             foreach (DaggerfallEntityBehaviour entityBehaviour in ActiveGameObjectDatabase.GetActiveEnemyBehaviours())
             {
                 if (entityBehaviour.EntityType == EntityTypes.EnemyMonster || entityBehaviour.EntityType == EntityTypes.EnemyClass)
@@ -715,20 +728,37 @@ namespace DaggerfallWorkshop.Game
                         // Check if enemy can actively target the local player. In multiplayer, enemies
                         // target PlayerMultiplayer objects rather than GameManager.PlayerEntityBehaviour.
                         bool enemyCanSeePlayer = EnemyCanSeeLocalPlayer(enemySenses);
+                        bool cachedLocalSight = enemyCanSeePlayer;
+                        double distanceSquared = 0;
+                        float sightRange = 0;
 
-                        // Multiplayer dungeons/enemies are active globally and often live at scene root.
-                        // enemySenses.WouldBeSpawnedInClassic is calculated by that enemy's own target/closest
-                        // PlayerMultiplayer, so it can be true because another player is fighting in a dungeon.
-                        // Do not let those far-away dungeon enemies block this local player's travel/rest.
-                        if (networkActive && !enemyCanSeePlayer)
+                        if (networkActive)
                         {
+                            EnemyEntity nearbyEnemy = entityBehaviour.Entity as EnemyEntity;
+                            if (nearbyEnemy == null || nearbyEnemy.CurrentHealth <= 0)
+                                continue;
+                            if (!includingPacified && nearbyEnemy.MobileEnemy.ID == (int)MobileTypes.Knight_CityWatch &&
+                                GuardHostility.BlocksPlayer(entityBehaviour.GetComponent<SetupDemoEnemy>(), PlayerMultiplayer.GetLocalPlayer()))
+                                continue;
+
+                            if (!TryGetMultiplayerEnemyDistanceSquared(entityBehaviour, out distanceSquared))
+                                continue;
+
+                            // TargetInSight can survive a suspended senses update or authority change.
+                            // Do not let a cached sight flag bypass the actual local sight range.
+                            // Use the same mobile data as EnemySenses, including modded sight modifiers.
+                            DaggerfallEnemy daggerfallEnemy = entityBehaviour.GetComponent<DaggerfallEnemy>();
+                            var mobile = daggerfallEnemy != null ? daggerfallEnemy.MobileUnit : null;
+                            float sightModifier = mobile != null ? mobile.Enemy.SightModifier : nearbyEnemy.MobileEnemy.SightModifier;
+                            sightRange = Mathf.Max(0f, enemySenses.SightRadius + sightModifier);
+                            if (enemyCanSeePlayer && distanceSquared > (double)sightRange * sightRange)
+                                enemyCanSeePlayer = false;
+
                             float localLimit = resting ? restingDistance : spawnDistance;
-                            if ((entityBehaviour.transform.position - PlayerController.transform.position).sqrMagnitude > localLimit * localLimit)
+                            if (!enemyCanSeePlayer && distanceSquared > (double)localLimit * localLimit)
                                 continue;
                         }
-
-                        // Allow for a shorter test distance if enemy is unaware of player while resting
-                        if (resting && !enemyCanSeePlayer && Vector3.Distance(entityBehaviour.transform.position, PlayerController.transform.position) > restingDistance)
+                        else if (resting && !enemyCanSeePlayer && Vector3.Distance(entityBehaviour.transform.position, PlayerController.transform.position) > restingDistance)
                             continue;
 
                         // Can enemy see player or is close enough they would be spawned in classic?
@@ -737,9 +767,15 @@ namespace DaggerfallWorkshop.Game
                             // Is it hostile or pacified?
                             EnemyMotor enemyMotor = entityBehaviour.GetComponent<EnemyMotor>();
                             EnemyEntity enemyEntity = entityBehaviour.Entity as EnemyEntity;
+                            if (networkActive && !includingPacified && enemyMotor == null)
+                                continue;
                             if (includingPacified || (enemyMotor.IsHostile && enemyEntity.MobileEnemy.Team != MobileTeams.PlayerAlly))
                             {
                                 areEnemiesNearby = true;
+                                if (logBlockers)
+                                    LogNearbyEnemyBlocker(diagnosticContext, entityBehaviour, enemyEntity, enemySenses,
+                                        enemyMotor, cachedLocalSight, enemyCanSeePlayer, distanceSquared,
+                                        sightRange, resting ? restingDistance : spawnDistance);
                                 break;
                             }
                         }
@@ -751,14 +787,189 @@ namespace DaggerfallWorkshop.Game
             foreach (FoeSpawner spawner in ActiveGameObjectDatabase.GetActiveFoeSpawners())
             {
                 // Is a spawner inside min distance?
-                if (Vector3.Distance(spawner.transform.position, PlayerController.transform.position) < spawnDistance)
+                float spawnerDistance = Vector3.Distance(spawner.transform.position, PlayerController.transform.position);
+                if (spawnerDistance < spawnDistance)
                 {
                     areEnemiesNearby = true;
+                    if (logBlockers)
+                        LogNearbySpawnerBlocker(diagnosticContext, spawner, spawnerDistance, spawnDistance);
                     break;
                 }
             }
 
             return areEnemiesNearby;
+        }
+
+        // Diagnostics never modify targeting, authority, effects or the result of the check.
+        private string NearbyBlockerLogPrefix(string context)
+        {
+            PlayerGPS gps = PlayerGPS;
+            string world = gps != null ? $"({gps.WorldX},{gps.WorldZ})" : "unknown";
+            string location = PlayerEnterExit.IsPlayerInsideDungeon ? "dungeon" :
+                PlayerEnterExit.IsPlayerInsideBuilding ? "building" : "exterior";
+            string peer = Mirror.NetworkServer.active ? (Mirror.NetworkClient.active ? "host" : "server") : "client";
+            return $"[NearbyBlocker] {context} blocked peer={peer} playerUnity={PlayerController.transform.position} playerDF={world} playerContext={location}";
+        }
+
+        private void LogNearbyEnemyBlocker(string context, DaggerfallEntityBehaviour behaviour,
+            EnemyEntity entity, EnemySenses senses, EnemyMotor motor, bool cachedLocalSight,
+            bool validLocalSight, double distanceSquared, float sightRange, float proximityLimit)
+        {
+            try
+            {
+                var identity = behaviour.GetComponent<Mirror.NetworkIdentity>();
+                var authority = behaviour.GetComponent<global::DynamicEnemyAuthority>();
+                var world = behaviour.GetComponent<global::EnemyWorldPosition>();
+                var effects = behaviour.GetComponent<EntityEffectManager>();
+                string reason = validLocalSight ? "local target in sight and within sight range" : "WouldBeSpawnedInClassic and within proximity range";
+                string target = senses.Target != null ? senses.Target.name : "none";
+                string network = identity != null ? $"netId={identity.netId} localAuthority={identity.hasAuthority}" : "netId=none localAuthority=n/a";
+                if (Mirror.NetworkServer.active && identity != null)
+                    network += identity.connectionToClient != null ? $" ownerConnection={identity.connectionToClient.connectionId}" : " owner=server";
+                string lifecycle = authority != null ? $"deactivated={authority.IsAuthorityDeactivatedForRetention} presentationSuspended={authority.IsLocalPresentationSuspended} dormant={authority.IsObserverRuntimeDormant} retentionDF={authority.HorizontalRetentionDistanceDF}" : "authorityComponent=none";
+                string location = world != null ? $"enemyDF=({world.worldX},{world.worldZ}) worldInitialized={world.initialized} locationState={world.PresentationLocationState} interior={world.isInteriorSpawn} dungeon={world.isDungeonSpawn} dungeonId='{world.PresentationDungeonInstanceId}' building={world.PresentationBuildingKey} region='{world.PresentationRegionName}' location='{world.PresentationLocationName}'" : "enemyDF=unavailable";
+                string effectState = effects != null ? effects.NetworkObserverDiagnosticState : "effectManager=none";
+                Debug.Log($"{NearbyBlockerLogPrefix(context)} reason='{reason}' enemy='{behaviour.name}' mobile={(MobileTypes)entity.MobileEnemy.ID} health={entity.CurrentHealth} {network} " +
+                    $"unityDistance={Vector3.Distance(behaviour.transform.position, PlayerController.transform.position):F2}m checkedDistance={Math.Sqrt(distanceSquared):F2}m sightRange={sightRange:F2}m proximityLimit={proximityLimit:F2}m enemyUnity={behaviour.transform.position} " +
+                    $"target='{target}' targetNetId={senses.targetNetId} TargetInSight={senses.TargetInSight} cachedLocalSight={cachedLocalSight} validLocalSight={validLocalSight} DetectedTarget={senses.DetectedTarget} WouldBeSpawnedInClassic={senses.WouldBeSpawnedInClassic} sensesEnabled={senses.enabled} entityEnabled={behaviour.enabled} hostile={(motor != null && motor.IsHostile)} team={entity.MobileEnemy.Team} " +
+                    $"{lifecycle} {location} {effectState}");
+            }
+            catch (Exception ex)
+            {
+                // A failed diagnostic must never change gameplay or unblock travel.
+                Debug.Log($"[NearbyBlocker] {context} blocked by enemy; diagnostic failed: {ex.Message}");
+            }
+        }
+
+        private void LogNearbySpawnerBlocker(string context, FoeSpawner spawner, float distance, float limit)
+        {
+            try
+            {
+                var identity = spawner.GetComponent<Mirror.NetworkIdentity>();
+                string network = identity != null ? identity.netId.ToString() : "none";
+                Debug.Log($"{NearbyBlockerLogPrefix(context)} reason='FoeSpawner within spawn distance' spawner='{spawner.name}' instanceId={spawner.GetInstanceID()} netId={network} " +
+                    $"unityDistance={distance:F2}m limit={limit:F2}m spawnerUnity={spawner.transform.position} foeType={spawner.FoeType} lastFoeType={spawner.lastFoeType} spawnCount={spawner.SpawnCount} allied={spawner.AlliedToPlayer} parent='{(spawner.transform.parent != null ? spawner.transform.parent.name : "none")}'");
+            }
+            catch (Exception ex)
+            {
+                Debug.Log($"[NearbyBlocker] {context} blocked by FoeSpawner; diagnostic failed: {ex.Message}");
+            }
+        }
+
+        // Returns false only for an enemy known to belong to a different location.
+        // Missing spawn metadata falls back to local Unity distance rather than
+        // making a newly spawned or local/mod enemy invisible to this check.
+        private bool TryGetMultiplayerEnemyDistanceSquared(DaggerfallEntityBehaviour enemy, out double distanceSquared)
+        {
+            Vector3 delta = enemy.transform.position - PlayerController.transform.position;
+            distanceSquared = delta.sqrMagnitude;
+            PlayerEnterExit enterExit = PlayerEnterExit;
+            if (enterExit == null)
+                return true;
+
+            global::EnemyWorldPosition world = enemy.GetComponent<global::EnemyWorldPosition>();
+            // A real dungeon parent can identify imported enemies even before the
+            // server has stamped their presentation ID.
+            DaggerfallDungeon enemyDungeon = enemy.GetComponentInParent<DaggerfallDungeon>();
+            string dungeonId = world != null ? world.PresentationDungeonInstanceId : string.Empty;
+            bool dungeonEnemy = enemyDungeon != null || !string.IsNullOrEmpty(dungeonId) ||
+                (world != null && (world.isDungeonSpawn ||
+                    world.PresentationLocationState == global::PositionMultiplayer.PartyLocationState.DungeonInterior));
+            if (!dungeonEnemy && world != null)
+            {
+                SetupDemoEnemy setup = enemy.GetComponent<SetupDemoEnemy>();
+                dungeonEnemy = setup != null && setup.isDungeonEnemy;
+            }
+            if (dungeonEnemy)
+            {
+                if (!enterExit.IsPlayerInsideDungeon)
+                    return false;
+                DaggerfallDungeon localDungeon = enterExit.Dungeon;
+                if (localDungeon != null)
+                {
+                    if (enemyDungeon != null && enemyDungeon != localDungeon)
+                    {
+                        if (string.IsNullOrEmpty(enemyDungeon.DungeonInstanceId) ||
+                            string.IsNullOrEmpty(localDungeon.DungeonInstanceId) ||
+                            enemyDungeon.DungeonInstanceId != localDungeon.DungeonInstanceId)
+                            return false;
+                    }
+                    if (!string.IsNullOrEmpty(dungeonId) &&
+                        !string.IsNullOrEmpty(localDungeon.DungeonInstanceId) &&
+                        dungeonId != localDungeon.DungeonInstanceId)
+                        return false;
+                }
+                return true;
+            }
+
+            DaggerfallInterior enemyInterior = enemy.GetComponentInParent<DaggerfallInterior>();
+            bool interiorEnemy = enemyInterior != null || (world != null && (world.isInteriorSpawn ||
+                world.PresentationLocationState == global::PositionMultiplayer.PartyLocationState.BuildingInterior));
+            if (interiorEnemy)
+            {
+                if (!enterExit.IsPlayerInsideBuilding)
+                    return false;
+                // A live interior parent is stronger evidence than requester metadata.
+                if (enemyInterior != null && enterExit.Interior != null)
+                    return enemyInterior == enterExit.Interior;
+
+                if (world != null && world.PresentationBuildingKey != 0)
+                {
+                    int localKey = enterExit.BuildingDiscoveryData.buildingKey;
+                    if (localKey == 0 && enterExit.Interior != null)
+                        localKey = enterExit.Interior.EntryDoor.buildingKey;
+                    if (localKey != 0 && localKey != world.PresentationBuildingKey)
+                        return false;
+
+                    PlayerGPS gps = PlayerGPS;
+                    if (gps != null && gps.HasCurrentLocation)
+                    {
+                        if (KnownDifferentEnemyLocationName(world.PresentationRegionName,
+                            gps.CurrentRegionName, gps.CurrentLocalizedRegionName) ||
+                            KnownDifferentEnemyLocationName(world.PresentationLocationName,
+                            gps.CurrentLocation.Name, gps.CurrentLocalizedLocationName))
+                            return false;
+                    }
+                }
+                return true;
+            }
+
+            // initialized is NOT a SyncVar. Clients use the received nonzero X/Z
+            // pair; the server can also recognize its explicitly initialized state.
+            bool hasWorldCoordinates = world != null && (world.initialized ||
+                (world.isClient && !world.isServer && (world.worldX != 0 || world.worldZ != 0)));
+            if (!hasWorldCoordinates)
+                return true;
+            if (enterExit.IsPlayerInside)
+                return false;
+
+            PlayerGPS localGPS = PlayerGPS;
+            if (localGPS != null)
+            {
+                // Match EnemyInterestManagement's DF-to-Unity conversion, but
+                // retain the actual vertical separation for the proximity test.
+                double dx = ((double)world.worldX - localGPS.WorldX) / 40.0;
+                double dz = ((double)world.worldZ - localGPS.WorldZ) / 40.0;
+                double dy = delta.y;
+                distanceSquared = dx * dx + dy * dy + dz * dz;
+            }
+            return true;
+        }
+
+        private static bool KnownDifferentEnemyLocationName(string remote, string original, string localized)
+        {
+            if (string.IsNullOrEmpty(remote) || (string.IsNullOrEmpty(original) && string.IsNullOrEmpty(localized)))
+                return false;
+            // PositionMultiplayer publishes trimmed names (up to 96 characters).
+            return !EnemyLocationNameMatches(remote, original) && !EnemyLocationNameMatches(remote, localized);
+        }
+
+        private static bool EnemyLocationNameMatches(string remote, string local)
+        {
+            if (string.IsNullOrEmpty(local)) return false;
+            local = local.Trim();
+            if (local.Length > 96) local = local.Substring(0, 96);
+            return string.Equals(remote, local, StringComparison.OrdinalIgnoreCase);
         }
 
         private bool EnemyCanSeeLocalPlayer(EnemySenses enemySenses)

@@ -198,7 +198,7 @@ public class LootCatcher : NetworkBehaviour
     const int LootWireFragment = 4096;
     const int LootWireMaxFragments = 2048; // 8 MiB safety ceiling, not a loot-item limit.
     const int LootWireMaxAssemblies = 8; // per player, bounds incomplete transfers
-    const byte UploadBegin = 1, UploadCommit = 2, UploadDrop = 3, UploadLegacy = 4;
+    const byte UploadBegin = 1, UploadCommit = 2, UploadDrop = 3, UploadLegacy = 4, UploadPropertySeed = 5;
     sealed class LootWireAssembly
     {
         public byte[][] parts;
@@ -392,6 +392,42 @@ public class LootCatcher : NetworkBehaviour
                 DaggerfallUI.AddHUDText("Loot transfer pending. You may close the inventory; retrying safely.");
         }
     }
+    public void RequestPropertyContainer(string scope, string key, string ownerSeed, int archive, int record, int image)
+    {
+        if (!isLocalPlayer) return;
+        uint upload = ++nextNonEditUpload;
+        if (ownerSeed != null) UploadLootText(0, upload, UploadPropertySeed, ownerSeed);
+        CmdRequestPropertyContainer(scope, key, upload, ownerSeed != null, archive, record, image);
+    }
+
+    [Command]
+    void CmdRequestPropertyContainer(string scope, string key, uint upload, bool hasSeed, int archive, int record, int image)
+    {
+        string seed = null;
+        if (hasSeed && !TakeUpload(0, upload, UploadPropertySeed, out seed)) return;
+        MultiplayerPropertyStorage.ServerRecord property;
+        if (!MultiplayerPropertyStorage.ServerRequest(netId, scope, key, seed, archive, record, image, out property)) return;
+        int version; string items;
+        if (!ServerReadWorldContainer(property.id, out version, out items)) return;
+        SendPropertySnapshot(connectionToClient, property, version, items, false);
+    }
+
+    void SendPropertySnapshot(NetworkConnection conn, MultiplayerPropertyStorage.ServerRecord property, int version, string items, bool persist)
+    {
+        TargetPropertySnapshot(conn, property.scope, property.key, property.id, version,
+            SendTargetLootText(conn, items), property.archive, property.record, property.image, persist);
+    }
+
+    [TargetRpc]
+    void TargetPropertySnapshot(NetworkConnection conn, string scope, string key, uint id, int version, uint payload,
+        int archive, int record, int image, bool persist)
+    {
+        string items;
+        if (TakeDownstreamText(payload, out items))
+            MultiplayerPropertyStorage.ReceiveSnapshot(scope, key, id, version, items, archive, record, image, persist);
+    }
+
+    public static bool ServerHasLootEdit(uint id) { return lootEdits.ContainsKey(id); }
     public uint RequestLootEdit(uint id, int version) { return ++nextEditRequest; }
 
     public void SendLootEditRequest(uint id, int version, uint request, string partySelection = "")
@@ -447,6 +483,11 @@ public class LootCatcher : NetworkBehaviour
         if (!TakeUpload(id, request, UploadBegin, out corpseItems))
         {
             Debug.LogError("[LootWire] Incomplete begin snapshot; request=" + request + " lootId=" + id);
+            TargetLootEditGrant(connectionToClient, id, request, false, -1, SendTargetLootText(connectionToClient, ""));
+            return;
+        }
+        if (!MultiplayerPropertyStorage.ServerCanEdit(id, netId))
+        {
             TargetLootEditGrant(connectionToClient, id, request, false, -1, SendTargetLootText(connectionToClient, ""));
             return;
         }
@@ -576,6 +617,7 @@ public class LootCatcher : NetworkBehaviour
             Debug.LogError("[LootWire] Reserved loot record disappeared id=" + id + " request=" + request);
             return;
         }
+        if (!MultiplayerPropertyStorage.ServerAcceptCommit(id, items)) return;
         serverLootItemsById[id] = items;
         if (items != previous) ++version;
         serverLootVersionById[id] = version;
@@ -586,7 +628,13 @@ public class LootCatcher : NetworkBehaviour
         Debug.Log("[LootTransaction] committed request=" + request + " lootId=" + id + " version=" + version);
         TargetLootEditCommitted(connectionToClient, id, request, version,
             SendTargetLootText(connectionToClient, items));
-        rpcReplaceLootContents(id, version, items);
+        MultiplayerPropertyStorage.ServerRecord property;
+        if (MultiplayerPropertyStorage.ServerRecordFor(id, out property))
+        {
+            foreach (var conn in MultiplayerPropertyStorage.ServerRecipients(property))
+                SendPropertySnapshot(conn, property, version, items, true);
+        }
+        else rpcReplaceLootContents(id, version, items);
         if (deferredWorldContainerForget.Contains(id)) ServerForgetWorldContainer(id);
         else if (!IsCorpseLootId(id)) DeleteEmptyClosedDrop(id);
     }
@@ -677,6 +725,7 @@ public class LootCatcher : NetworkBehaviour
     public static bool BindWorldContainer(uint id, int version, DaggerfallLoot loot, string contents)
     {
         if (!NetworkClient.active || id == 0 || IsCorpseLootId(id) || loot == null ||
+            WorldContainerSync.RejectSharedFurnitureSnapshot(loot) ||
             (loot.ContainerType != LootContainerTypes.RandomTreasure &&
              loot.ContainerType != LootContainerTypes.HouseContainers))
             return false;
@@ -689,6 +738,51 @@ public class LootCatcher : NetworkBehaviour
         if (bound != null) bound.SuppressRemovalNotification();
         catcher.ApplyLootEditSnapshot(id, version, contents ?? string.Empty);
         return true;
+    }
+
+    // Same local edit/reservation bridge, but property snapshots are exact save
+    // item data and may only be bound to the selected owner-specific container.
+    public static bool BindPropertyContainer(uint id, int version, DaggerfallLoot loot, string items)
+    {
+        if (!NetworkClient.active || id == 0 || loot == null || !MultiplayerPropertyStorage.IsBinding(id, loot)) return false;
+        var catcher = FindAnyUsableLootCatcher();
+        return catcher != null && catcher.ApplyPropertyContents(id, version, loot, items);
+    }
+
+    bool ApplyPropertyContents(uint id, int version, DaggerfallLoot loot, string items)
+    {
+        if (!MultiplayerPropertyStorage.IsBinding(id, loot) || !MultiplayerPropertyStorage.IsPropertyPayload(items)) return false;
+        var sync = loot.GetComponent<LootMultiplayer>();
+        if (sync != null && sync.lootId != 0 && sync.lootId != id) return false;
+        int applied;
+        if (localLootVersionById.TryGetValue(id, out applied) && version < applied) return true;
+        if (sync != null && sync.DeferSnapshot(version, items)) return true;
+        if (sync != null) sync.BeginNetworkApply();
+        try
+        {
+            MultiplayerPropertyStorage.ApplyExact(loot, items);
+            if (sync == null || sync.lootId == 0)
+            {
+                RegisterLocalLoot(id, version, loot, items, false);
+                sync = loot.GetComponent<LootMultiplayer>();
+            }
+            else
+            {
+                localLootById[id] = loot;
+                localLootVersionById[id] = version;
+                localLootItemsById[id] = items;
+                sync.ConfigureNetworkLoot(id, version, items);
+            }
+            if (sync != null) sync.SuppressRemovalNotification();
+            TryRefreshOpenLootWindow(loot, "property-snapshot");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError("[PropertyStorage] Could not apply inventory: " + ex);
+            return false;
+        }
+        finally { if (sync != null) sync.EndNetworkApply(); }
     }
 
     public static void UnbindWorldContainer(uint id, DaggerfallLoot loot)
@@ -839,6 +933,7 @@ public class LootCatcher : NetworkBehaviour
         public ulong loadId;
         public string entityName;
         public bool isEnemyClass;
+        public bool mirroredX;
     }
     sealed class CorpseLedger
     {
@@ -870,6 +965,16 @@ public class LootCatcher : NetworkBehaviour
     static float nextCorpseCleanup;
 
     readonly Queue<PendingCorpse> pendingCorpses = new Queue<PendingCorpse>();
+    // New corpses should not wait behind historical replay pages. Keep the same
+    // bounded creation budget, with priority for live publications.
+    sealed class LiveCorpse
+    {
+        public PendingCorpse pending;
+        public Transform root;
+        public float expires;
+    }
+    readonly Queue<LiveCorpse> liveCorpses = new Queue<LiveCorpse>();
+    readonly Dictionary<uint, DaggerfallLoot> liveCorpseMarkers = new Dictionary<uint, DaggerfallLoot>();
     string replayArea;
     Transform replayRoot;
     int replayWorldX, replayWorldZ;
@@ -1065,20 +1170,30 @@ public class LootCatcher : NetworkBehaviour
             id = id, area = area, sequence = ++corpseSequence,
             localPosition = root != null ? root.InverseTransformPoint(loot.transform.position) : Vector3.zero,
             archive = loot.TextureArchive, record = loot.TextureRecord, loadId = loot.LoadID,
-            entityName = loot.entityName, isEnemyClass = loot.isEnemyClass
+            entityName = loot.entityName, isEnemyClass = loot.isEnemyClass,
+            mirroredX = loot.transform.localScale.x < 0f
         };
-        if (!area.StartsWith("D:", StringComparison.Ordinal))
+        bool dungeonArea = area.StartsWith("D:", StringComparison.Ordinal);
+        double finalEnemyX = world.worldX, finalEnemyZ = world.worldZ;
+        bool finalMovementSample = false;
+        if (!dungeonArea)
         {
-            // Enemy logical coordinates are authoritative across terrain wrapping.
-            // Add only the corpse-to-enemy displacement, not the host's current terrain.
-            data.worldX = world.worldX + (double)(loot.transform.position.x - enemy.transform.position.x) * 40.0;
-            data.worldZ = world.worldZ + (double)(loot.transform.position.z - enemy.transform.position.z) * 40.0;
+            // The corpse is created at the final Unity pose. The last periodic DF
+            // coordinate sample may still be from before the killing blow/knockback.
+            // Correct only the server-simulated actor's unsampled movement. Remote
+            // owner publications remain authoritative across terrain frame seams.
+            finalMovementSample = world.TryGetFinalCorpseWorldPosition(out finalEnemyX, out finalEnemyZ);
+            data.worldX = finalEnemyX + (double)(loot.transform.position.x - enemy.transform.position.x) * 40.0;
+            data.worldZ = finalEnemyZ + (double)(loot.transform.position.z - enemy.transform.position.z) * 40.0;
             float compensationY = GameManager.Instance.StreamingWorld.WorldCompensation.y;
             data.exteriorY = loot.transform.position.y - compensationY;
             data.groundProbeY = enemy.transform.position.y - compensationY;
         }
+        Vector3 createdPosition = loot.transform.position;
+        // Exterior cleanup should use the same final position as the corpse ledger.
         // Building cleanup uses the city's exterior entrance, never a moving indoor point.
-        int pixelWorldX = world.worldX, pixelWorldZ = world.worldZ;
+        int pixelWorldX = area == "E" ? Mathf.RoundToInt((float)data.worldX) : world.worldX;
+        int pixelWorldZ = area == "E" ? Mathf.RoundToInt((float)data.worldZ) : world.worldZ;
         if (world.isInteriorSpawn && !world.isDungeonSpawn)
         {
             foreach (var identity in NetworkServer.spawned.Values)
@@ -1114,6 +1229,108 @@ public class LootCatcher : NetworkBehaviour
         bool witnessedHere = NetworkClient.active && CurrentCorpseArea(out localRoot) == area &&
             Vector3.Distance(GameManager.Instance.PlayerObject.transform.position, enemy.transform.position) <= 200f;
         if (worldPlacement && !witnessedHere) culler.RequestReplayGrounding(data.groundProbeY);
+        Debug.Log($"[CorpsePosition] id={id} enemy='{enemy.name}' area={area} " +
+            $"enemyUnity={enemy.transform.position.ToString("F3")} createdUnity={createdPosition.ToString("F3")} " +
+            $"afterCapture={loot.transform.position.ToString("F3")} " +
+            $"lastEnemyDF={world.worldX}/{world.worldZ} finalEnemyDF={finalEnemyX:F2}/{finalEnemyZ:F2} " +
+            $"corpseDF={data.worldX:F2}/{data.worldZ:F2} dungeonLocal={data.localPosition.ToString("F3")} " +
+            $"finalMovementSample={finalMovementSample} witnessedHere={witnessedHere}");
+        // Send the new record now, before the caller destroys the enemy. Late
+        // arrivals still use the unchanged paged area ledger.
+        PublishLiveCorpse(data);
+    }
+
+    static void PublishLiveCorpse(CorpseAppearance appearance)
+    {
+        int version; string items;
+        if (!serverLootVersionById.TryGetValue(appearance.id, out version) ||
+            !serverLootItemsById.TryGetValue(appearance.id, out items)) return;
+        foreach (var peer in NetworkServer.connections.Values)
+        {
+            if (peer == null || peer == NetworkServer.localConnection || !peer.isAuthenticated ||
+                !peer.isReady || peer.identity == null) continue;
+            var player = peer.identity.GetComponent<PositionMultiplayer>();
+            if (ServerCorpseArea(player) != appearance.area) continue;
+            if (appearance.area == "E")
+            {
+                double dx = appearance.worldX - player.x, dz = appearance.worldZ - player.z;
+                if (dx * dx + dz * dz > CorpseReplayRadiusDF * CorpseReplayRadiusDF) continue;
+            }
+            var catcher = peer.identity.GetComponent<LootCatcher>();
+            if (catcher == null) continue;
+            try
+            {
+                // Same party filtering and reliable fragmented inventory transport
+                // as replay. Do not send a new global appearance broadcast.
+                PartyQuestLootOverlay.ServerReplayCorpse(peer, appearance.id & ~CorpseLootIdFlag);
+                catcher.TargetLiveCorpse(peer, appearance, version, catcher.SendTargetLootText(peer, items));
+            }
+            catch (Exception ex)
+            {
+                // A failed fast-path must not interrupt native enemy cleanup.
+                Debug.LogWarning("[CorpseReplay] Live publication failed for " + appearance.id + ": " + ex.Message);
+            }
+        }
+    }
+
+    [TargetRpc]
+    void TargetLiveCorpse(NetworkConnection target, CorpseAppearance appearance, int version, uint payload)
+    {
+        string items;
+        if (!TakeDownstreamText(payload, out items)) return;
+        if (!isLocalPlayer || NetworkServer.active || retiredCorpseIds.Contains(appearance.id)) return;
+        Transform root;
+        if (CurrentCorpseArea(out root) != appearance.area || root == null) return;
+        var pending = new PendingCorpse { appearance = appearance, version = version, items = items ?? string.Empty };
+        DaggerfallLoot existing;
+        if (localLootById.TryGetValue(appearance.id, out existing) && existing != null)
+        {
+            // Correct a witnessed corpse before the ordered despawn, including a
+            // locally hidden corpse. This does not activate or duplicate the marker.
+            RestoreLiveCorpse(appearance.area, root, pending);
+            return;
+        }
+        // No local corpse yet: wait for the original enemy to disappear, but not
+        // for the next half-second area request or a historical replay backlog.
+        liveCorpses.Enqueue(new LiveCorpse { pending = pending, root = root,
+            expires = Time.realtimeSinceStartup + 5f });
+    }
+
+    void RestoreLiveCorpse(string area, Transform root, PendingCorpse pending)
+    {
+        try
+        {
+            RestoreCorpse(area, root, pending);
+            DaggerfallLoot marker;
+            if (localLootById.TryGetValue(pending.appearance.id, out marker) && marker != null &&
+                (marker.transform.parent == root || marker.transform.IsChildOf(root)))
+                liveCorpseMarkers[pending.appearance.id] = marker;
+        }
+        catch (Exception ex) { Debug.LogWarning("[CorpseReplay] Live restore failed: " + ex); }
+    }
+
+    int ProcessLiveCorpses(string area, Transform root)
+    {
+        int restored = 0;
+        // Rotate waiting entries so one enemy awaiting despawn cannot block others.
+        int examined = Math.Min(liveCorpses.Count, 16);
+        while (examined-- > 0 && restored < 2)
+        {
+            var live = liveCorpses.Dequeue();
+            var pending = live.pending;
+            if (retiredCorpseIds.Contains(pending.appearance.id) || area != pending.appearance.area ||
+                root == null || root != live.root || Time.realtimeSinceStartup >= live.expires) continue;
+            DaggerfallLoot existing;
+            if (NetworkClient.spawned.ContainsKey(pending.appearance.id & ~CorpseLootIdFlag) &&
+                (!localLootById.TryGetValue(pending.appearance.id, out existing) || existing == null))
+            {
+                liveCorpses.Enqueue(live);
+                continue;
+            }
+            RestoreLiveCorpse(area, root, pending);
+            restored++;
+        }
+        return restored;
     }
 
     IEnumerator ReplayCorpses()
@@ -1130,13 +1347,14 @@ public class LootCatcher : NetworkBehaviour
             {
                 replayArea = current; replayRoot = currentRoot; replayWorldX = wx; replayWorldZ = wz;
                 ++replayRequest; replayCursor = 0; replayWaiting = false;
-                pendingCorpses.Clear(); replayNextRequest = 0f;
+                pendingCorpses.Clear(); liveCorpseMarkers.Clear(); replayNextRequest = 0f;
             }
             if (current != null && NetworkClient.ready)
             {
                 // Actual client creation queue: packet bunching cannot instantiate a
                 // whole area's corpse history in one client frame.
-                for (int n = 0; n < 2 && pendingCorpses.Count > 0; n++)
+                int liveRestored = ProcessLiveCorpses(current, currentRoot);
+                for (int n = liveRestored; n < 2 && pendingCorpses.Count > 0; n++)
                 {
                     var pending = pendingCorpses.Peek();
                     if (retiredCorpseIds.Contains(pending.appearance.id)) { pendingCorpses.Dequeue(); continue; }
@@ -1144,6 +1362,18 @@ public class LootCatcher : NetworkBehaviour
                     if (NetworkClient.spawned.ContainsKey(pending.appearance.id & ~CorpseLootIdFlag) &&
                         (!localLootById.TryGetValue(pending.appearance.id, out witnessed) || witnessed == null)) break;
                     pendingCorpses.Dequeue();
+                    // The regular ledger cursor still advances normally. Avoid
+                    // applying an identical live snapshot a second time; if the
+                    // marker was removed/rebuilt or a newer revision arrived, replay it.
+                    DaggerfallLoot liveMarker, localMarker;
+                    int appliedVersion;
+                    if (liveCorpseMarkers.TryGetValue(pending.appearance.id, out liveMarker))
+                    {
+                        liveCorpseMarkers.Remove(pending.appearance.id);
+                        if (liveMarker != null && localLootById.TryGetValue(pending.appearance.id, out localMarker) &&
+                            localMarker == liveMarker && localLootVersionById.TryGetValue(pending.appearance.id, out appliedVersion) &&
+                            appliedVersion >= pending.version) continue;
+                    }
                     try { RestoreCorpse(current, currentRoot, pending); }
                     catch (Exception ex) { Debug.LogError("[CorpseReplay] Could not restore corpse: " + ex); }
                 }
@@ -1236,6 +1466,15 @@ public class LootCatcher : NetworkBehaviour
         if (request != replayRequest) return;
         replayCursor = nextCursor; replayWaiting = false;
     }
+    // Synchronize horizontal orientation without replacing the local model/sprite size.
+    public static void SetCorpseHorizontalMirror(DaggerfallLoot loot, bool mirrored)
+    {
+        if (loot == null) return;
+        Vector3 scale = loot.transform.localScale;
+        scale.x = Mathf.Abs(scale.x) * (mirrored ? -1f : 1f);
+        loot.transform.localScale = scale;
+    }
+
     void RestoreCorpse(string area, Transform root, PendingCorpse pending)
     {
         var data = pending.appearance;
@@ -1257,7 +1496,8 @@ public class LootCatcher : NetworkBehaviour
             // Reuse witnessed/modded corpses, but do not assume an existing server
             // marker is already in the local player's active layout. Host death handling
             // can have created it under a different area, or the layout was rebuilt.
-            // Repair only a mismatched parent; preserve valid local/modded placement.
+            // The server record is the final shared corpse position, including ordinary knockback.
+            // Exterior replay owns world placement and preserves its locally grounded height.
             bool misplaced = existing.transform.parent != root && !existing.transform.IsChildOf(root);
             if (misplaced)
             {
@@ -1267,9 +1507,11 @@ public class LootCatcher : NetworkBehaviour
             }
             var oldCuller = existing.GetComponent<MPCorpseLocalCuller>();
             if (oldCuller == null) oldCuller = existing.gameObject.AddComponent<MPCorpseLocalCuller>();
-            bool repairWorld = !area.StartsWith("D:", StringComparison.Ordinal) && (misplaced || NetworkServer.active);
+            bool repairWorld = !area.StartsWith("D:", StringComparison.Ordinal);
+            if (!repairWorld) existing.transform.position = position;
             oldCuller.InitializeForReplay(data.area, data.worldX, data.worldZ, data.exteriorY, repairWorld);
             if (repairWorld) oldCuller.RequestReplayGrounding(data.groundProbeY);
+            SetCorpseHorizontalMirror(existing, data.mirroredX);
             ApplyReplaceLootContents(data.id, pending.version, pending.items);
             PartyQuestLootOverlay.ReconcileCorpse(existing);
             return;
@@ -1278,6 +1520,7 @@ public class LootCatcher : NetworkBehaviour
             InventoryContainerImages.Corpse2, position, root, data.archive, data.record, data.loadId, null, false);
         if (loot == null) return;
         loot.customDrop = true; loot.playerOwned = false;
+        SetCorpseHorizontalMirror(loot, data.mirroredX);
         loot.entityName = data.entityName; loot.isEnemyClass = data.isEnemyClass;
         loot.WorldContext = game.PlayerEnterExit.WorldContext;
         var culler = loot.GetComponent<MPCorpseLocalCuller>();
@@ -1537,6 +1780,7 @@ public class LootCatcher : NetworkBehaviour
 
     DaggerfallLoot getPlayerLoot(int loc)
     {
+        if (global::MultiplayerPropertyManager.IsScoped) return null;
         Transform lootParent = getLocationLoot(loc);
         if (lootParent == null)
             return null;
@@ -1694,6 +1938,7 @@ public class LootCatcher : NetworkBehaviour
         if (loot == null || loot.Items == null)
             return string.Empty;
 
+        if (MultiplayerPropertyStorage.IsPropertyContainerObject(loot)) return MultiplayerPropertyStorage.Encode(loot.Items);
         string items = string.Empty;
 
         // Read live instances: CloneAll converts custom subclasses to base items,
@@ -2008,6 +2253,7 @@ public class LootCatcher : NetworkBehaviour
     {
         string items;
         if (!TakeDownstreamText(payload, out items)) return;
+        if (global::MultiplayerPropertyManager.IsScoped) return;
         try
         {
             Vector3 pos = new Vector3(x, y, z);
@@ -2219,7 +2465,7 @@ public class LootCatcher : NetworkBehaviour
         return this;
     }
 
-    void RegisterLocalLoot(uint lootId, int version, DaggerfallLoot loot, string serializedItems)
+    void RegisterLocalLoot(uint lootId, int version, DaggerfallLoot loot, string serializedItems, bool rename = true)
     {
         if (loot == null || retiredCorpseIds.Contains(lootId))
             return;
@@ -2235,7 +2481,7 @@ public class LootCatcher : NetworkBehaviour
         lootMultiplayer.lootCatcher = GetLocalLootCatcher();
         lootMultiplayer.ConfigureNetworkLoot(lootId, version, serializedItems ?? string.Empty);
 
-        if (!loot.name.Contains(lootId.ToString()))
+        if (rename && !loot.name.Contains(lootId.ToString()))
             loot.name = loot.name + "_NetLoot_" + lootId;
     }
 
@@ -2797,6 +3043,15 @@ public class LootCatcher : NetworkBehaviour
                 return;
             }
 
+            if (MultiplayerPropertyStorage.IsPropertyPayload(items))
+            {
+                ApplyPropertyContents(lootId, version, loot, items);
+                return;
+            }
+            if (MultiplayerPropertyStorage.IsBinding(lootId, loot)) return;
+            // Reject late shared snapshots after a furniture object becomes
+            // private character storage. This also covers edit acknowledgements.
+            if (WorldContainerSync.RejectSharedFurnitureSnapshot(loot)) return;
             LootMultiplayer lootMultiplayer = loot.GetComponent<LootMultiplayer>();
             if (lootMultiplayer != null && lootMultiplayer.DeferSnapshot(version, items))
                 return;

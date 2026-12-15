@@ -41,6 +41,61 @@ namespace DaggerfallWorkshop.Game
         private float currentRunSpeed = 0;
         private Dictionary<string, float> runSpeedModifierList = new Dictionary<string, float>();
 
+        // Console removals suppress normal modifiers instead of destroying them. Mods can
+        // still remove their own IDs, and a real ResetSpeed invalidates the entire layer.
+        readonly HashSet<string> consoleWalkAdded = new HashSet<string>();
+        readonly HashSet<string> consoleRunAdded = new HashSet<string>();
+        readonly HashSet<string> consoleWalkSuppressed = new HashSet<string>();
+        readonly HashSet<string> consoleRunSuppressed = new HashSet<string>();
+
+        public bool AddConsoleSpeedMod(out string uid, float value, bool run)
+        {
+            bool added = run ? AddRunSpeedMod(out uid, value) : AddWalkSpeedMod(out uid, value);
+            if (added) (run ? consoleRunAdded : consoleWalkAdded).Add(uid);
+            return added;
+        }
+
+        public bool RemoveConsoleSpeedMod(string uid, bool run)
+        {
+            var modifiers = run ? runSpeedModifierList : walkSpeedModifierList;
+            var added = run ? consoleRunAdded : consoleWalkAdded;
+            var suppressed = run ? consoleRunSuppressed : consoleWalkSuppressed;
+            if (string.IsNullOrEmpty(uid) || !modifiers.ContainsKey(uid) || suppressed.Contains(uid)) return false;
+            if (added.Contains(uid)) return RemoveSpeedMod(uid, run);
+            suppressed.Add(uid);
+            if (run) updateRunSpeed = true; else updateWalkSpeed = true;
+            return true;
+        }
+
+        public void ClearConsoleSpeedMods(bool run)
+        {
+            var modifiers = run ? runSpeedModifierList : walkSpeedModifierList;
+            var added = run ? consoleRunAdded : consoleWalkAdded;
+            var suppressed = run ? consoleRunSuppressed : consoleWalkSuppressed;
+            foreach (string uid in added) modifiers.Remove(uid);
+            added.Clear();
+            foreach (string uid in modifiers.Keys) suppressed.Add(uid);
+            if (run) updateRunSpeed = true; else updateWalkSpeed = true;
+        }
+
+        public void RestoreConsoleSpeedMods()
+        {
+            if (consoleWalkAdded.Count != 0 || consoleWalkSuppressed.Count != 0)
+            {
+                foreach (string uid in consoleWalkAdded) walkSpeedModifierList.Remove(uid);
+                consoleWalkAdded.Clear();
+                consoleWalkSuppressed.Clear();
+                updateWalkSpeed = true;
+            }
+            if (consoleRunAdded.Count != 0 || consoleRunSuppressed.Count != 0)
+            {
+                foreach (string uid in consoleRunAdded) runSpeedModifierList.Remove(uid);
+                consoleRunAdded.Clear();
+                consoleRunSuppressed.Clear();
+                updateRunSpeed = true;
+            }
+        }
+
         public delegate bool CanPlayerRun();
         public CanPlayerRun CanRun { get; set; }
         public bool runningMode = false;
@@ -236,6 +291,8 @@ namespace DaggerfallWorkshop.Game
             if (!removeRunSpeed && walkSpeedModifierList.ContainsKey(UID))
             {
                 walkSpeedModifierList.Remove(UID);
+                consoleWalkAdded.Remove(UID);
+                consoleWalkSuppressed.Remove(UID);
                 removed = true;
             }
 
@@ -243,6 +300,8 @@ namespace DaggerfallWorkshop.Game
             if (removeRunSpeed && runSpeedModifierList.ContainsKey(UID))
             {
                 runSpeedModifierList.Remove(UID);
+                consoleRunAdded.Remove(UID);
+                consoleRunSuppressed.Remove(UID);
                 removed = true;
             }
 
@@ -266,6 +325,8 @@ namespace DaggerfallWorkshop.Game
             if (walkSpeedReset)
             {
                 walkSpeedModifierList.Clear();
+                consoleWalkAdded.Clear();
+                consoleWalkSuppressed.Clear();
                 reset = true;
                 updateWalkSpeed = true;
             }
@@ -274,6 +335,8 @@ namespace DaggerfallWorkshop.Game
             if (runSpeedReset)
             {
                 runSpeedModifierList.Clear();
+                consoleRunAdded.Clear();
+                consoleRunSuppressed.Clear();
                 reset = true;
                 updateRunSpeed = true;
             }
@@ -306,20 +369,10 @@ namespace DaggerfallWorkshop.Game
             if (updateWalkSpeed)
             {
                 //shunt collection as a numerator into a object var to be used.
-                using (var modifierValue = walkSpeedModifierList.GetEnumerator())
-                {
-                    //if the first item is moved do this, calculate speed using base speed as the starting point.
-                    if (modifierValue.MoveNext())
-                    {
-                        overrideSpeed = baseWalkSpeed * modifierValue.Current.Value;
-
-                        //once first move next is done to get speed from base value, start while loop to sequentally calculate subsequent values.
-                        while (modifierValue.MoveNext())
-                        {
-                            overrideSpeed = overrideSpeed * modifierValue.Current.Value;
-                        }
-                    }
-                }
+                overrideSpeed = baseWalkSpeed;
+                foreach (var modifier in walkSpeedModifierList)
+                    if (!consoleWalkSuppressed.Contains(modifier.Key))
+                        overrideSpeed *= modifier.Value;
 
                 //assign override speed and switch updateWalkSpeed to false to stop it from looping every time it is called.
                 //only want it to loop when collection changes - AKA, add, remove, ect - or modder forces switch flip.
@@ -356,20 +409,10 @@ namespace DaggerfallWorkshop.Game
             if (updateRunSpeed)
             {
                 //shunt collection as a numerator into a object var to be used.
-                using (var modifierValue = runSpeedModifierList.GetEnumerator())
-                {
-                    //if the first item is moved do this, calculate speed using base speed as the starting point.
-                    if (modifierValue.MoveNext())
-                    {
-                        overrideSpeed = baseRunSpeed * modifierValue.Current.Value;
-
-                        //once first move next is done to get speed from base value, start while loop to sequentally calculate subsequent values.
-                        while (modifierValue.MoveNext())
-                        {
-                            overrideSpeed = overrideSpeed * modifierValue.Current.Value;
-                        }
-                    }
-                }
+                overrideSpeed = baseRunSpeed;
+                foreach (var modifier in runSpeedModifierList)
+                    if (!consoleRunSuppressed.Contains(modifier.Key))
+                        overrideSpeed *= modifier.Value;
 
                 //assign override speed and switch updateWalkSpeed to false to stop it from looping every time it is called.
                 //only want it to loop when collection changes - AKA, add, remove, ect - or modder forces switch flip.

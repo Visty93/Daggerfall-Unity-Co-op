@@ -109,6 +109,8 @@ public class LootMultiplayer : MonoBehaviour
     // All ordinary loot keeps the original transaction path unchanged.
     public bool BeginEdit(DaggerfallUnityItem clickedItem, Action action)
     {
+        if (loot == null) loot = GetComponent<DaggerfallLoot>();
+        if (!MultiplayerPropertyStorage.AllowEdit(loot)) return false;
         ExternalPickups.Poll(false);
         // A canceled split/quantity popup may have left an approved edit open.
         // Resolve it from the current real inventory when the user attempts another

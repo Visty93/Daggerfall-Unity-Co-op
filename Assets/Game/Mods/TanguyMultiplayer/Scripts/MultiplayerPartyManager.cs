@@ -1647,6 +1647,7 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
     {
         if (origin == null || target == null || target.LifeState != PlayerMultiplayer.MultiplayerLifeState.Alive)
             return false;
+        if (!global::MultiplayerPropertyManager.ServerSameScope(origin.netId, target.netId)) return false;
         PositionMultiplayer a = origin.GetComponent<PositionMultiplayer>();
         PositionMultiplayer b = target.GetComponent<PositionMultiplayer>();
         if (a == null || b == null) return false;

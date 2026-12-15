@@ -116,8 +116,8 @@ public sealed class CoopHostBrowserSettings : ServerBrowserSettings
 public static class ServerBrowserModels
 {
     // Bump with incompatible network changes. Platform-independent: Windows/Linux must match.
-    public const int Protocol = 2;
-    public const string CoopRelease = "1.14";
+    public const int Protocol = 4;
+    public const string CoopRelease = "1.15";
     public const string GameKey = "visty93.dfu-coop";
     public const int MaxDetailsBytes = 131072;
     public static string Build { get { return CoopRelease; } }

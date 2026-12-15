@@ -219,6 +219,15 @@ namespace DaggerfallWorkshop.Game.MagicAndEffects
             }
         }
 
+        // Read-only snapshot for an explicit nearby-enemy rejection diagnostic.
+        public string NetworkObserverDiagnosticState
+        {
+            get
+            {
+                return $"effectCanSuspend={CanSuspendNetworkObserverUpdates} effectBundles={instancedBundles.Count} pendingRemovals={bundlesToRemove.Count} wipeAllBundles={wipeAllBundles} readySpell={readySpell != null} castInProgress={castInProgress} effectWakeUntil={observerEffectWakeUntil} unscaledTime={Time.unscaledTime:F2}";
+            }
+        }
+
         private float observerEffectWakeUntil;
         private void WakeObserverForEffect()
         {

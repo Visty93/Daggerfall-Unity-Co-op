@@ -2879,7 +2879,8 @@ void InitWhenInInteriorOrDungeon(StaticDoor? door = null, bool initFromLoadingSa
                     }
 
                     bool oldDebugTeleportMode = daggerfallAutomap.DebugTeleportMode;
-                    daggerfallAutomap.DebugTeleportMode = !oldDebugTeleportMode;
+                    Wenzil.Console.ConsoleCheatState.Set(daggerfallAutomap, "DebugTeleportMode",
+                        () => daggerfallAutomap.DebugTeleportMode, value => daggerfallAutomap.DebugTeleportMode = value, !oldDebugTeleportMode);
                     if (daggerfallAutomap.DebugTeleportMode == true)
                         return "debug teleport mode has been enabled";
                     else

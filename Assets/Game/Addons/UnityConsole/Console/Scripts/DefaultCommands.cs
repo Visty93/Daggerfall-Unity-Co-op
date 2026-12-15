@@ -26,6 +26,61 @@ using DaggerfallWorkshop.Game.Utility.ModSupport.ModSettings;
 
 namespace Wenzil.Console
 {
+    // Keep console-only scalar changes separate from normal gameplay/mod state.
+    // Capture the first pre-command value, and do not overwrite a later external change.
+    internal static class ConsoleCheatState
+    {
+        interface IChange
+        {
+            object Target { get; }
+            string Key { get; }
+            void Restore();
+        }
+
+        sealed class Change<T> : IChange
+        {
+            public object Target { get; set; }
+            public string Key { get; set; }
+            public T Original, Last;
+            public Func<T> Read;
+            public Action<T> Write;
+
+            public void Restore()
+            {
+                if (Target is UnityEngine.Object unityObject && !unityObject) return;
+                if (EqualityComparer<T>.Default.Equals(Read(), Last)) Write(Original);
+            }
+        }
+
+        static readonly List<IChange> changes = new List<IChange>();
+
+        internal static void Set<T>(object target, string key, Func<T> read, Action<T> write, T value)
+        {
+            changes.RemoveAll(c => c.Target is UnityEngine.Object obj && !obj);
+            var change = changes.Find(c => object.ReferenceEquals(c.Target, target) && c.Key == key) as Change<T>;
+            T current = read();
+            if (change == null)
+            {
+                change = new Change<T> { Target = target, Key = key, Original = current, Read = read, Write = write };
+                changes.Add(change);
+            }
+            else if (!EqualityComparer<T>.Default.Equals(current, change.Last))
+                change.Original = current;
+            write(value);
+            change.Last = read();
+        }
+
+        internal static void RestoreAll()
+        {
+            for (int i = changes.Count - 1; i >= 0; --i)
+            {
+                var change = changes[i];
+                try { change.Restore(); changes.RemoveAt(i); }
+                catch (Exception ex) { Debug.LogWarning("[ConsoleCheats] Could not restore " + change.Key + ": " + ex.Message); }
+            }
+        }
+    }
+
     public class DefaultCommands : MonoBehaviour
     {
         public static bool showDebugStrings = false;
@@ -401,7 +456,7 @@ namespace Wenzil.Console
                 if (playerEntity != null && levitateMotor != null)
                 {
                     playerEntity.NoClipMode = !playerEntity.NoClipMode;
-                    levitateMotor.IsLevitating = playerEntity.NoClipMode;
+                    levitateMotor.SetConsoleLevitation(playerEntity.NoClipMode);
                     GameManager.Instance.PlayerController.gameObject.layer = playerEntity.NoClipMode ? LayerMask.NameToLayer("NoclipLayer") : LayerMask.NameToLayer("Player");
 
                     return string.Format("Noclip enabled: {0}", playerEntity.NoClipMode);
@@ -698,7 +753,7 @@ namespace Wenzil.Console
                 }
                 else if (!float.TryParse(args[0], out speed))
                 {
-                    if (speedChanger.RemoveSpeedMod(args[0].ToString()))
+                    if (speedChanger.RemoveConsoleSpeedMod(args[0], false))
                         return string.Format("Walk speed modifier " + args[0].ToString() + " removed");
                     else
                         return error + " Walk speed: " + speedChanger.RefreshWalkSpeed().ToString();
@@ -709,17 +764,18 @@ namespace Wenzil.Console
                 }
                 else if (speed == -1)
                 {
-                    speedChanger.walkSpeedOverride = !speedChanger.walkSpeedOverride;
+                    ConsoleCheatState.Set(speedChanger, "walkSpeedOverride", () => speedChanger.walkSpeedOverride,
+                        value => { speedChanger.walkSpeedOverride = value; speedChanger.updateWalkSpeed = true; }, !speedChanger.walkSpeedOverride);
                     return string.Format("Walk speed override set to: " + speedChanger.walkSpeedOverride);
                 }
                 else if (speed == -2)
                 {
-                    speedChanger.ResetSpeed(true, false);
+                    speedChanger.ClearConsoleSpeedMods(false);
                     return string.Format("Walk speed modifiers cleared. Walk speed is " + speedChanger.RefreshWalkSpeed().ToString()); 
                 }
                 else
                 {
-                    speedChanger.AddWalkSpeedMod(out UID, speed);
+                    speedChanger.AddConsoleSpeedMod(out UID, speed, false);
                     return string.Format("Walk speed Modifier added (UID: " + UID + "). Walk speed is " + speedChanger.RefreshWalkSpeed().ToString());
                 }
 
@@ -759,7 +815,7 @@ namespace Wenzil.Console
                 }
                 else if (!float.TryParse(args[0], out speed))
                 {
-                    if (speedChanger.RemoveSpeedMod(args[0].ToString(), true))
+                    if (speedChanger.RemoveConsoleSpeedMod(args[0], true))
                         return string.Format("Run speed modifier " + args[0].ToString() + " removed");
                     else
                         return error + " Run speed is " + speedChanger.RefreshRunSpeed().ToString();
@@ -770,17 +826,18 @@ namespace Wenzil.Console
                 }
                 else if (speed == -1)
                 {
-                    speedChanger.runSpeedOverride = !speedChanger.runSpeedOverride;
+                    ConsoleCheatState.Set(speedChanger, "runSpeedOverride", () => speedChanger.runSpeedOverride,
+                        value => { speedChanger.runSpeedOverride = value; speedChanger.updateRunSpeed = true; }, !speedChanger.runSpeedOverride);
                     return string.Format("Run speed override set to: " + speedChanger.runSpeedOverride.ToString());
                 }
                 else if (speed == -2)
                 {
-                    speedChanger.ResetSpeed(false, true);
+                    speedChanger.ClearConsoleSpeedMods(true);
                     return string.Format("Run speed modifiers cleared. Run speed is " + speedChanger.RefreshRunSpeed().ToString());
                 }
                 else
                 {
-                    speedChanger.AddRunSpeedMod(out UID, speed);
+                    speedChanger.AddConsoleSpeedMod(out UID, speed, true);
                     return string.Format("Run speed Modifier added (UID: " + UID + "). Run speed is " + speedChanger.RefreshRunSpeed().ToString());
                 }
             }
@@ -822,7 +879,8 @@ namespace Wenzil.Console
                 {
                     try
                     {
-                        DaggerfallWorkshop.DaggerfallUnity.Instance.WorldTime.TimeScale = speed;
+                        var worldTime = DaggerfallWorkshop.DaggerfallUnity.Instance.WorldTime;
+                        ConsoleCheatState.Set(worldTime, "TimeScale", () => worldTime.TimeScale, value => worldTime.TimeScale = value, (float)speed);
                         return string.Format("Time Scale set to: {0}", speed);
                     }
                     catch
@@ -928,7 +986,8 @@ namespace Wenzil.Console
                     return error;
                 else
                 {
-                    acrobatMotor.gravity = gravity == -1 ? AcrobatMotor.defaultGravity : gravity;
+                    ConsoleCheatState.Set(acrobatMotor, "gravity", () => acrobatMotor.gravity,
+                        value => acrobatMotor.gravity = value, gravity == -1 ? AcrobatMotor.defaultGravity : gravity);
                     return string.Format("Gravity set to: {0}", acrobatMotor.gravity);
                 }
 
@@ -969,7 +1028,8 @@ namespace Wenzil.Console
                     return error;
                 else
                 {
-                    acrobatMotor.jumpSpeed = speed == -1 ? AcrobatMotor.defaultJumpSpeed : speed;
+                    ConsoleCheatState.Set(acrobatMotor, "jumpSpeed", () => acrobatMotor.jumpSpeed,
+                        value => acrobatMotor.jumpSpeed = value, speed == -1 ? AcrobatMotor.defaultJumpSpeed : speed);
                     return string.Format("Jump speed set to: {0}", acrobatMotor.jumpSpeed);
                 }
             }
@@ -990,7 +1050,8 @@ namespace Wenzil.Console
                     return error;
                 else
                 {
-                    acrobatMotor.airControl = !acrobatMotor.airControl;
+                    ConsoleCheatState.Set(acrobatMotor, "airControl", () => acrobatMotor.airControl,
+                        value => acrobatMotor.airControl = value, !acrobatMotor.airControl);
                     return string.Format("air control set to: {0}", acrobatMotor.airControl);
                 }
             }
@@ -1533,12 +1594,12 @@ namespace Wenzil.Console
                 string state = args[0];
                 if (string.Compare(state, "on", true) == 0)
                 {
-                    levitateMotor.IsLevitating = true;
+                    levitateMotor.SetConsoleLevitation(true);
                     return "Player is now levitating";
                 }
                 else if (string.Compare(state, "off", true) == 0)
                 {
-                    levitateMotor.IsLevitating = false;
+                    levitateMotor.SetConsoleLevitation(false);
                     return "Player is no longer levitating";
                 }
 

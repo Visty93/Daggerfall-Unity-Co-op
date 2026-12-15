@@ -64,6 +64,8 @@ namespace DaggerfallWorkshop.Game.Utility
         CityNavigation cityNavigation;
 
         List<PoolItem> populationPool = new List<PoolItem>();
+        const int returnedGuardOverflow = 4;
+        const float returnedGuardQuotaGrace = 5f;
 
         #endregion
 
@@ -78,6 +80,8 @@ namespace DaggerfallWorkshop.Game.Utility
             public float quotaRecycleRequestedTime;         // Game time when quota recycling was requested
             public float distanceToPlayer;                  // Distance to player
             public MobilePersonNPC npc;                     // NPC motor
+            public uint returnedGuardTicket;                // Prepared, not yet published
+            public float returnedGuardQuotaGraceUntil;      // Brief protection from quota recycling
         }
 
         #endregion
@@ -206,7 +210,7 @@ namespace DaggerfallWorkshop.Game.Utility
             for (int i = 0; i < populationPool.Count; i++)
             {
                 PoolItem item = populationPool[i];
-                if (!item.active)
+                if (!item.active || item.returnedGuardTicket != 0)
                     continue;
 
                 activeCount++;
@@ -236,7 +240,7 @@ namespace DaggerfallWorkshop.Game.Utility
             for (int i = 0; i < populationPool.Count && activeCount - alreadyScheduledForRecycle > maxPopulation; i++)
             {
                 PoolItem item = populationPool[i];
-                if (!item.active || !item.scheduleEnable || item.scheduleRecycle)
+                if (!item.active || !item.scheduleEnable || item.scheduleRecycle || item.returnedGuardTicket != 0)
                     continue;
 
                 item.active = false;
@@ -257,7 +261,8 @@ namespace DaggerfallWorkshop.Game.Utility
                 for (int i = 0; i < populationPool.Count; i++)
                 {
                     PoolItem item = populationPool[i];
-                    if (!item.active || item.scheduleEnable || item.scheduleRecycle)
+                    if (!item.active || item.scheduleEnable || item.scheduleRecycle || item.returnedGuardTicket != 0 ||
+                        item.returnedGuardQuotaGraceUntil > Time.realtimeSinceStartup)
                         continue;
 
                     if (item.distanceToPlayer > farthestDistance)
@@ -312,6 +317,7 @@ namespace DaggerfallWorkshop.Game.Utility
                 // Schedule for enabling
                 poolItem.active = true;
                 poolItem.scheduleEnable = true;
+                poolItem.returnedGuardQuotaGraceUntil = 0f;
 
                 populationPool[item] = poolItem;
             }
@@ -330,6 +336,8 @@ namespace DaggerfallWorkshop.Game.Utility
             for (int i = 0; i < populationPool.Count; i++)
             {
                 PoolItem poolItem = populationPool[i];
+                if (poolItem.returnedGuardTicket != 0)
+                    continue;
 
                 // Get distance to player
                 poolItem.distanceToPlayer = Vector3.Distance(playerGPS.transform.position, poolItem.npc.Motor.transform.position);
@@ -391,6 +399,7 @@ namespace DaggerfallWorkshop.Game.Utility
                     poolItem.scheduleRecycle = false;
                     poolItem.scheduleQuotaRecycle = false;
                     poolItem.quotaRecycleRequestedTime = 0f;
+                    poolItem.returnedGuardQuotaGraceUntil = 0f;
                     if (poolItem.npc.Asset)
                         poolItem.npc.Asset.transform.localPosition = Vector3.zero;
 
@@ -408,6 +417,299 @@ namespace DaggerfallWorkshop.Game.Utility
                         billboardRenderer.enabled = (poolItem.npc.Motor.MoveCount > 0) ? true : false;
                 }
             }
+        }
+
+        // This is an ordinary local population item, not an extra network prefab.
+        // The reservation occupies a pool slot but is not registered or rendered
+        // until the server commits the replacement. The normal quota pass will
+        // compensate for overflow by recycling the farthest eligible NPCs.
+        public bool TryPrepareReturnedGuard(uint ticket, int worldX, int worldZ, Vector3 oldScenePosition)
+        {
+            if (ticket == 0 || !Mirror.NetworkClient.active || !dfLocation || !cityNavigation ||
+                !playerGPS || maxPopulation <= 0)
+            {
+                Debug.Log($"[GUARDS][Retire] NPC prepare blocked ticket={ticket} reason=manager-not-ready");
+                return false;
+            }
+            var racialOverride = GameManager.Instance.PlayerEffectManager.GetRacialOverrideEffect();
+            if (racialOverride != null && racialOverride.SuppressPopulationSpawns) return false;
+            UpdateMultiplayerPopulationQuota();
+            RectOffset rect = dfLocation.LocationRect;
+            if (worldX < Mathf.Min(rect.left, rect.right) || worldX > Mathf.Max(rect.left, rect.right) ||
+                worldZ < Mathf.Min(rect.top, rect.bottom) || worldZ > Mathf.Max(rect.top, rect.bottom)) return false;
+
+            // Use an actual nearby unoccupied navigation tile, never a random
+            // town-wide spawn position or a wall/roof-to-ground teleport.
+            DFPosition grid = cityNavigation.WorldToNavGridPosition(new DFPosition(worldX, worldZ));
+            Vector3 spawn = Vector3.zero;
+            float best = 2.5f * 2.5f;
+            bool found = false;
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dz = -1; dz <= 1; dz++)
+                {
+                    DFPosition tile = new DFPosition(grid.X + dx, grid.Y + dz);
+                    if (cityNavigation.GetNavGridWeightLocal(tile) <= 0 ||
+                        cityNavigation.HasFlags(tile, CityNavigation.TileFlags.Occupied)) continue;
+                    Vector3 candidate = cityNavigation.WorldToScenePosition(cityNavigation.NavGridToWorldPosition(tile));
+                    float x = candidate.x - oldScenePosition.x, z = candidate.z - oldScenePosition.z;
+                    float dist = x * x + z * z;
+                    if (dist > best || Mathf.Abs(candidate.y - oldScenePosition.y) > 3f) continue;
+                    best = dist;
+                    spawn = candidate;
+                    found = true;
+                }
+            // Keep the normal 2.5m search unchanged. Only if it fails, look
+            // farther away for the nearest tile reachable without crossing geometry.
+            bool usedFallback = false;
+            if (!found)
+            {
+                usedFallback = TryFindReturnedGuardFallback(grid, oldScenePosition, ticket, out spawn);
+                found = usedFallback;
+            }
+            if (!found)
+            {
+                Debug.Log($"[GUARDS][Retire] NPC prepare blocked ticket={ticket} reason=no-nearby-nav-tile world={worldX}/{worldZ} scene={oldScenePosition} fallback=5m");
+                return false;
+            }
+
+            int activeCount = 0, slot = -1;
+            for (int i = 0; i < populationPool.Count; i++)
+            {
+                PoolItem candidate = populationPool[i];
+                if (candidate.active) { activeCount++; continue; }
+                if (slot >= 0 || !candidate.npc || !candidate.npc.Motor || candidate.npc.Motor.gameObject.activeSelf)
+                    continue;
+                var eb = candidate.npc.GetComponent<DaggerfallEntityBehaviour>();
+                if (eb && eb.Entity != null && eb.Entity.CurrentHealth <= 0) continue;
+                slot = i;
+            }
+            if (activeCount >= maxPopulation + returnedGuardOverflow)
+            {
+                Debug.Log($"[GUARDS][Retire] NPC prepare blocked ticket={ticket} reason=overflow-full active={activeCount} quota={maxPopulation} overflow={returnedGuardOverflow} limit={maxPopulation + returnedGuardOverflow}");
+                return false;
+            }
+            if (slot < 0 && populationPool.Count < Mathf.Max(baseMaxPopulation, maxPopulation) + returnedGuardOverflow)
+                slot = CreateNewPoolItem();
+            if (slot < 0)
+            {
+                Debug.Log($"[GUARDS][Retire] NPC prepare blocked ticket={ticket} reason=no-pool-slot count={populationPool.Count} quota={maxPopulation}");
+                return false;
+            }
+
+            PoolItem item = populationPool[slot];
+            item.active = true;
+            item.scheduleEnable = item.scheduleRecycle = item.scheduleQuotaRecycle = false;
+            item.quotaRecycleRequestedTime = 0f;
+            item.returnedGuardQuotaGraceUntil = 0f;
+            item.returnedGuardTicket = ticket;
+            populationPool[slot] = item;
+            try
+            {
+                // Initialize in this call, then deactivate before the next frame.
+                // No PopulationManager enable event has been raised yet.
+                item.npc.Motor.transform.position = spawn;
+                // Fallback already found and checked the actual ground-aligned pose.
+                // Do not raycast again and accidentally align onto a nearby actor.
+                if (!usedFallback)
+                    GameObjectHelper.AlignBillboardToGround(item.npc.Motor.gameObject, new Vector2(0, 2f));
+                if (Mathf.Abs(item.npc.Motor.transform.position.y - oldScenePosition.y) > 3f)
+                    throw new System.InvalidOperationException("Returned guard floor differs from source");
+                item.npc.Motor.gameObject.SetActive(true);
+                if (!item.npc.Asset) throw new System.InvalidOperationException("Missing mobile guard asset");
+                item.npc.InitialiseReturnedCityGuard(GetEntityRace());
+                item.npc.Motor.InitMotor();
+                Vector2 size = item.npc.Asset.GetSize();
+                if (Mathf.Abs(size.y - 2f) > 0.1f)
+                    item.npc.Asset.transform.Translate(0, (size.y - 2f) * 0.52f, 0);
+                item.npc.Motor.gameObject.SetActive(false);
+                item.distanceToPlayer = Vector3.Distance(playerGPS.transform.position, item.npc.Motor.transform.position);
+                populationPool[slot] = item;
+                Debug.Log($"[GUARDS][Retire] prepared ticket={ticket} activeBefore={activeCount} quota={maxPopulation}" +
+                    (usedFallback ? $" fallback=5m offsetXZ={Vector2.Distance(new Vector2(oldScenePosition.x, oldScenePosition.z), new Vector2(spawn.x, spawn.z)):F2}m" : ""));
+                return true;
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning($"[GUARDS][Retire] NPC prepare failed ticket={ticket}: {ex.Message}");
+                CompleteReturnedGuard(ticket, false);
+                return false;
+            }
+        }
+
+        // Conversion-only fallback. Never change the town navgrid or ordinary NPC spawning.
+        private bool TryFindReturnedGuardFallback(DFPosition grid, Vector3 source, uint ticket, out Vector3 spawn)
+        {
+            const float maxDistance = 5f;
+            const float maxVerticalDifference = 3f;
+            const float billboardCentre = 2f * 0.52f;
+            const float groundProbeHalfHeight = 4.5f;
+            spawn = Vector3.zero;
+            float best = maxDistance * maxDistance;
+            bool found = false;
+            int inRange = 0, unwalkable = 0, occupied = 0, noGround = 0, heightRejected = 0;
+            int destinationBlocked = 0, rayBlocked = 0, capsuleBlocked = 0, valid = 0;
+            string destinationExample = "none", rayExample = "none", capsuleExample = "none";
+            // Include the grid rounding/centre offset, then enforce the actual scene distance.
+            int radius = Mathf.CeilToInt(maxDistance / (2f * CityNavigation.HalfTile)) + 2;
+            for (int dx = -radius; dx <= radius; dx++)
+                for (int dz = -radius; dz <= radius; dz++)
+                {
+                    DFPosition tile = new DFPosition(grid.X + dx, grid.Y + dz);
+                    // No terrain sampling here: only the candidate's horizontal position is needed.
+                    Vector3 candidate = cityNavigation.WorldToScenePosition(cityNavigation.NavGridToWorldPosition(tile), false);
+                    float x = candidate.x - source.x, z = candidate.z - source.z;
+                    float dist = x * x + z * z;
+                    if (dist > maxDistance * maxDistance) continue;
+                    inRange++;
+                    if (cityNavigation.GetNavGridWeightLocal(tile) <= 0) { unwalkable++; continue; }
+                    if (cityNavigation.HasFlags(tile, CityNavigation.TileFlags.Occupied)) { occupied++; continue; }
+
+                    // Probe relative to the guard's current height, not the sampled terrain.
+                    // A raised surface can be above the old terrain+0.2m ray origin.
+                    // Prefer the actual floor giving a billboard centre closest to the source.
+                    // The wider probe also lets us distinguish missing ground from wrong height.
+                    float expectedFloor = source.y - billboardCentre;
+                    Vector3 probe = new Vector3(candidate.x, expectedFloor + groundProbeHalfHeight, candidate.z);
+                    RaycastHit[] groundHits = Physics.RaycastAll(probe, Vector3.down, 2f * groundProbeHalfHeight,
+                        Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+                    bool hasGround = false;
+                    float bestHeight = float.PositiveInfinity;
+                    float groundY = 0f;
+                    foreach (RaycastHit hit in groundHits)
+                    {
+                        if (!IsReturnedGuardGeometry(hit.collider) || hit.normal.y <= 0.25f) continue;
+                        hasGround = true;
+                        float heightDifference = Mathf.Abs(hit.point.y + billboardCentre - source.y);
+                        if (heightDifference > maxVerticalDifference || heightDifference >= bestHeight) continue;
+                        bestHeight = heightDifference;
+                        groundY = hit.point.y;
+                    }
+                    if (!hasGround) { noGround++; continue; }
+                    if (float.IsPositiveInfinity(bestHeight)) { heightRejected++; continue; }
+                    candidate.y = groundY + billboardCentre;
+                    string blocker;
+                    ReturnedGuardPathResult pathResult = CheckReturnedGuardFallbackPath(source, candidate, out blocker);
+                    switch (pathResult)
+                    {
+                        case ReturnedGuardPathResult.DestinationBlocked:
+                            destinationBlocked++;
+                            if (destinationExample == "none") destinationExample = blocker;
+                            continue;
+                        case ReturnedGuardPathResult.RayBlocked:
+                            rayBlocked++;
+                            if (rayExample == "none") rayExample = blocker;
+                            continue;
+                        case ReturnedGuardPathResult.CapsuleBlocked:
+                            capsuleBlocked++;
+                            if (capsuleExample == "none") capsuleExample = blocker;
+                            continue;
+                    }
+                    valid++;
+                    if (dist > best) continue;
+                    best = dist;
+                    spawn = candidate;
+                    found = true;
+                }
+            // One summary per fallback attempt; counts are mutually exclusive and only
+            // include tile centres within the real 5m horizontal radius.
+            Debug.Log($"[GUARDS][Retire] nav-fallback ticket={ticket} found={found} inRange={inRange} " +
+                $"unwalkable={unwalkable} occupied={occupied} noGround={noGround} height={heightRejected} " +
+                $"destinationBlocked={destinationBlocked} rayBlocked={rayBlocked} capsuleBlocked={capsuleBlocked} valid={valid} " +
+                $"destinationExample={destinationExample} rayExample={rayExample} capsuleExample={capsuleExample}");
+            return found;
+        }
+
+        private static bool IsReturnedGuardGeometry(Collider col)
+        {
+            // Ignore the converting guard itself and other actors, but not buildings,
+            // terrain or doors. The navgrid occupancy check still applies to NPC tiles.
+            return col && !col.GetComponentInParent<MobilePersonNPC>() &&
+                !col.GetComponentInParent<MobilePersonMotor>() &&
+                !col.GetComponentInParent<DaggerfallEntityBehaviour>() &&
+                !col.GetComponentInParent<PlayerMultiplayer>() &&
+                !col.GetComponentInParent<CharacterController>();
+        }
+
+        private enum ReturnedGuardPathResult
+        {
+            Clear,
+            DestinationBlocked,
+            RayBlocked,
+            CapsuleBlocked,
+        }
+
+        private static string DescribeReturnedGuardBlocker(Collider col)
+        {
+            return col ? $"'{col.gameObject.name}' ({col.GetType().Name}, parent='{(col.transform.parent ? col.transform.parent.name : "none")}')" : "none";
+        }
+
+        private static ReturnedGuardPathResult CheckReturnedGuardFallbackPath(Vector3 source, Vector3 destination, out string blocker)
+        {
+            blocker = "none";
+            const float radius = 0.18f;
+            Vector3 body = Vector3.up * 0.35f;
+            // Keep the existing obstruction checks unchanged; identify which one rejects a tile.
+            foreach (Collider col in Physics.OverlapCapsule(destination - body, destination + body,
+                radius, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+                if (IsReturnedGuardGeometry(col))
+                {
+                    blocker = DescribeReturnedGuardBlocker(col);
+                    return ReturnedGuardPathResult.DestinationBlocked;
+                }
+
+            Vector3 delta = destination - source;
+            float length = delta.magnitude;
+            if (length <= 0.001f) return ReturnedGuardPathResult.Clear;
+            Vector3 direction = delta / length;
+            // Centre ray also checks geometry that a sweep starting overlapped may miss.
+            foreach (RaycastHit hit in Physics.RaycastAll(source, direction, length,
+                Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+                if (IsReturnedGuardGeometry(hit.collider))
+                {
+                    blocker = DescribeReturnedGuardBlocker(hit.collider);
+                    return ReturnedGuardPathResult.RayBlocked;
+                }
+            foreach (RaycastHit hit in Physics.CapsuleCastAll(source - body, source + body, radius,
+                direction, length, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+                if (IsReturnedGuardGeometry(hit.collider))
+                {
+                    blocker = DescribeReturnedGuardBlocker(hit.collider);
+                    return ReturnedGuardPathResult.CapsuleBlocked;
+                }
+            return ReturnedGuardPathResult.Clear;
+        }
+
+        public bool CompleteReturnedGuard(uint ticket, bool commit)
+        {
+            if (ticket == 0) return false;
+            for (int i = 0; i < populationPool.Count; i++)
+            {
+                PoolItem item = populationPool[i];
+                if (item.returnedGuardTicket != ticket) continue;
+                item.returnedGuardTicket = 0;
+                item.active = commit && item.npc && item.npc.Motor && item.npc.Asset;
+                item.scheduleEnable = item.scheduleRecycle = item.scheduleQuotaRecycle = false;
+                item.quotaRecycleRequestedTime = 0f;
+                item.returnedGuardQuotaGraceUntil = item.active ? Time.realtimeSinceStartup + returnedGuardQuotaGrace : 0f;
+                populationPool[i] = item;
+                if (item.active)
+                {
+                    item.npc.Motor.gameObject.SetActive(true);
+                    item.npc.Motor.InitMotor();
+                    // Publish immediately through the ordinary MobileNpcSync registration event.
+                    OnMobileNPCEnable?.Invoke(item);
+                    Debug.Log($"[GUARDS][Retire] NPC committed ticket={ticket} quota={maxPopulation}");
+                    return true;
+                }
+                if (item.npc && item.npc.Motor)
+                {
+                    item.npc.Motor.gameObject.SetActive(false);
+                    if (item.npc.Asset) item.npc.Asset.transform.localPosition = Vector3.zero;
+                }
+                Debug.Log($"[GUARDS][Retire] NPC reservation released ticket={ticket}");
+                return false;
+            }
+            return false;
         }
 
         // Gets next free pool item

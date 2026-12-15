@@ -264,6 +264,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
     private Transform enemyTransform;
     private float nextAuthorityCheckTime = 0f;
     private NetworkConnectionToClient currentOwner;
+    private SetupDemoEnemy guardAuthoritySetup;
     private GameObject visual;
     private EnemyWorldPosition worldPosition;
     private float spawnTime;
@@ -743,6 +744,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         enemyTransform = transform;
         visual = transform.Find("MobileUnitBillboard")?.gameObject;
         worldPosition = GetComponent<EnemyWorldPosition>();
+        guardAuthoritySetup = GetComponent<SetupDemoEnemy>();
         spawnTime = Time.time; // keep scaled time for destroy/spawn grace; menus should not burn grace time
         authoritySlot = nextAuthoritySlot++;
         nextAuthorityCheckTime = Time.unscaledTime + (authoritySlot % AuthorityStaggerSlots) * (GetEffectiveAuthorityCheckInterval() / AuthorityStaggerSlots);
@@ -1147,6 +1149,16 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         // simulating against missing local floors after the owner leaves.
         bool anyPlayerWithinDeactivate = false;
 
+        // Managed guards may hand off from a paused surrender/court owner to a
+        // different, active hostile target. Keep the existing distance and context
+        // rules, and do not touch persistent/ordinary enemy ownership.
+        bool managedGuard = guardAuthoritySetup != null && guardAuthoritySetup.HasGuardTargets &&
+            guardAuthoritySetup.SyncedMotorIsHostile;
+        NetworkConnectionToClient simulationOwner = currentOwner ?? NetworkServer.localConnection;
+        bool guardOwnerBlocked = false;
+        PlayerMultiplayer bestGuardCourtCandidate = null;
+        float bestGuardCourtDistU = float.MaxValue;
+
         // Best candidate within switch bounds (3D Unity distance)
         PlayerMultiplayer bestCandidate = null;
         float bestCandidateDistU = float.MaxValue;
@@ -1202,6 +1214,24 @@ public class DynamicEnemyAuthority : NetworkBehaviour
             //  - 3D distance within switchDistanceU
             bool candidateInBounds = (absYU <= maxYDistance) && (distU <= switchDistanceU);
 
+            if (managedGuard)
+            {
+                var connection = player.connectionToClient as NetworkConnectionToClient;
+                if (connection != null && connection == simulationOwner)
+                    guardOwnerBlocked = player.GuardCourtSimulationBlocked;
+                else if (candidateInBounds && distU < bestGuardCourtDistU &&
+                    connection != null && connection.isReady &&
+                    !player.GuardCourtSimulationBlocked &&
+                    player.LifeState == PlayerMultiplayer.MultiplayerLifeState.Alive &&
+                    player.PlayerMPCurrentHealth > 0 &&
+                    guardAuthoritySetup.HasGuardTarget(player.netId) &&
+                    GuardHostility.SharesGuardLocation(guardAuthoritySetup, player))
+                {
+                    bestGuardCourtCandidate = player;
+                    bestGuardCourtDistU = distU;
+                }
+            }
+
             if (candidateInBounds && distU < bestCandidateDistU)
             {
                 bestCandidate = player;
@@ -1235,7 +1265,11 @@ public class DynamicEnemyAuthority : NetworkBehaviour
             ownerAbsYU <= maxYDistance &&
             ownerDistU  <= switchDistanceU;
 
-        if (ownerInBounds)
+        bool guardCourtHandoff = guardOwnerBlocked && bestGuardCourtCandidate != null;
+        if (guardCourtHandoff)
+            bestCandidate = bestGuardCourtCandidate;
+
+        if (ownerInBounds && !guardCourtHandoff)
         {
             ShowVisuals();
             return; // keep current owner; do not switch just because someone is a bit closer
@@ -1252,6 +1286,8 @@ public class DynamicEnemyAuthority : NetworkBehaviour
 
                 { EnemyInterestManagement.PrepareOwner(netIdentity, newOwner); netIdentity.AssignClientAuthority(newOwner); }
                 currentOwner = newOwner;
+                if (guardCourtHandoff)
+                    Debug.Log($"[GUARDS][Authority] guard={netId} court-owner={simulationOwner?.identity?.netId} new-owner={bestCandidate.netId}");
                 SetAuthorityDeactivated(false);
 
                 // Server side: inert RB (if any) and clear NT buffer.

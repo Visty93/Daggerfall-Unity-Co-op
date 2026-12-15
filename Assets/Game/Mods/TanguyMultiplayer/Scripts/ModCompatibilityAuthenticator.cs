@@ -129,8 +129,8 @@ public sealed class ModCompatibilityAuthenticator : NetworkAuthenticator
         challenges.Remove(conn);
         string reason;
         bool wantsRoster = false;
-        if (request.protocol != Protocol) reason = "Incompatible DFU Co-op mod-handshake protocol.";
-        else if (request.build != ServerBrowserModels.Build) reason = "Different DFU Co-op build. Server: " + ServerBrowserModels.Build;
+        if (request.build != ServerBrowserModels.Build) reason = "Different DFU Co-op build. Server: " + ServerBrowserModels.Build + "; yours: " + (request.build ?? "unknown");
+        else if (request.protocol != Protocol) reason = "Incompatible DFU Co-op mod-handshake protocol.";
         else
         {
             try

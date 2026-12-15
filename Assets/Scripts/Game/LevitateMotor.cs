@@ -22,6 +22,8 @@ namespace DaggerfallWorkshop.Game
         const float standardLevitateMoveSpeed = 4.0f;
 
         bool playerLevitating = false;
+        bool consoleLevitationChanged;
+        bool levitationBeforeConsole;
         bool playerSwimming = false;
         PlayerMotor playerMotor;
         PlayerSpeedChanger speedChanger;
@@ -35,7 +37,42 @@ namespace DaggerfallWorkshop.Game
         public bool IsLevitating
         {
             get { return playerLevitating; }
-            set { SetLevitating(value); }
+            set
+            {
+                // A normal gameplay write takes precedence over a previous console write.
+                consoleLevitationChanged = false;
+                SetLevitating(value);
+            }
+        }
+
+        public bool HasConsoleLevitation { get { return consoleLevitationChanged; } }
+
+        public void SetConsoleLevitation(bool value)
+        {
+            if (!playerMotor) return;
+            if (!consoleLevitationChanged) levitationBeforeConsole = playerLevitating;
+            consoleLevitationChanged = true;
+            SetLevitating(value);
+        }
+
+        // Save loading discards old levitation; any carried noclip is a cheat,
+        // while restored spell effects subsequently use the normal property setter.
+        public void ResetLevitationForLoad(bool noClip)
+        {
+            consoleLevitationChanged = noClip;
+            levitationBeforeConsole = false;
+            SetLevitating(noClip);
+        }
+
+        public void RestoreConsoleLevitation(bool wasNoClip, bool hasLevitationEffect)
+        {
+            if (!playerMotor) return;
+            if (consoleLevitationChanged || wasNoClip)
+            {
+                bool restore = hasLevitationEffect || (consoleLevitationChanged && levitationBeforeConsole);
+                consoleLevitationChanged = false;
+                SetLevitating(restore);
+            }
         }
 
         public bool IsSwimming

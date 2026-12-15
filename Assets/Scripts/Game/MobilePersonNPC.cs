@@ -135,6 +135,17 @@ namespace DaggerfallWorkshop.Game
 
         #region Public Methods
 
+        // Standard city-watch civilian appearance for a server-approved return to patrol.
+        public void InitialiseReturnedCityGuard(Races townRace)
+        {
+            gender = Genders.Male;
+            personOutfitVariant = 0;
+            IsGuard = true;
+            pickpocketByPlayerAttempted = false;
+            SetRace(townRace);
+            SetPerson();
+        }
+
         /// <summary>
         /// randomize NPC with current race - set current race before calling this function with property Race.
         /// </summary>

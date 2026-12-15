@@ -426,12 +426,60 @@ private static readonly Dictionary<uint, float> playerGuardSpawnCooldowns = new 
             nextGroupWipeCheckTime = Time.realtimeSinceStartup + 0.25f;
             ServerEvaluateLocalGroupWipe();
         }
+        SyncLocalGuardCourtState();
         SyncLocalPlayerHealthToMP();
         SyncLocalPlayerStealthAndConcealmentToMP();
         ApplyLifeStateVisualIfChanged(false);
         MaintainSeparateDownedCorpseVisibility();
         MaintainPureClientSavedDungeonAnchor();
         UpdateDungeonSizeWarning();
+    }
+
+    // Managed city-watch guards only. A court/surrender window can stop the
+    // owning client's physics while other players are still fighting the guard.
+    [SyncVar] private bool guardCourtSimulationBlocked;
+    private bool localGuardCourtSimulationBlocked;
+    private DaggerfallWorkshop.Game.UserInterfaceWindows.DaggerfallMessageBox guardSurrenderDialogue;
+    public bool GuardCourtSimulationBlocked => isLocalPlayer
+        ? localGuardCourtSimulationBlocked : guardCourtSimulationBlocked;
+
+    public void TrackGuardSurrenderDialogue(DaggerfallWorkshop.Game.UserInterfaceWindows.DaggerfallMessageBox dialogue)
+    {
+        if (!isLocalPlayer) return;
+        guardSurrenderDialogue = dialogue;
+        SyncLocalGuardCourtState();
+    }
+
+    // Update, not FixedUpdate or a scaled coroutine: court screens pause physics.
+    private void SyncLocalGuardCourtState()
+    {
+        if (!isLocalPlayer || !NetworkClient.active || !NetworkClient.ready ||
+            GameManager.Instance == null || !GameManager.Instance.IsReady ||
+            GameManager.Instance.PlayerEntity == null) return;
+
+        PlayerEntity player = GameManager.Instance.PlayerEntity;
+        bool surrenderOpen = guardSurrenderDialogue != null && DaggerfallUI.UIManager != null &&
+            object.ReferenceEquals(DaggerfallUI.UIManager.TopWindow, guardSurrenderDialogue);
+        if (!surrenderOpen) guardSurrenderDialogue = null;
+        bool blocked = surrenderOpen || player.Arrested || player.InPrison;
+        if (localGuardCourtSimulationBlocked == blocked) return;
+        localGuardCourtSimulationBlocked = blocked;
+        if (isServer) ServerSetGuardCourtSimulationBlocked(blocked);
+        else CmdSetGuardCourtSimulationBlocked(blocked);
+    }
+
+    [Command]
+    private void CmdSetGuardCourtSimulationBlocked(bool blocked)
+    {
+        ServerSetGuardCourtSimulationBlocked(blocked);
+    }
+
+    [Server]
+    private void ServerSetGuardCourtSimulationBlocked(bool blocked)
+    {
+        if (guardCourtSimulationBlocked == blocked) return;
+        guardCourtSimulationBlocked = blocked;
+        Debug.Log($"[GUARDS][Authority] player={netId} courtOrSurrender={blocked}");
     }
 
     // Notification only: never changes SmallerDungeons or delays dungeon generation.
@@ -1162,6 +1210,7 @@ private static readonly Dictionary<uint, float> playerGuardSpawnCooldowns = new 
         if (!isServer)
             return;
 
+        if (!global::MultiplayerPropertyManager.ServerSameScope(netId, targetPlayerNetId)) return;
         if (targetPlayerNetId == 0 || string.IsNullOrEmpty(spellData))
             return;
 
@@ -1412,7 +1461,7 @@ private static readonly Dictionary<uint, float> playerGuardSpawnCooldowns = new 
         uint localNetId = GetLocalPlayerNetIdSafe();
 
         // The caster already sees the real local spell animation/missile/sound.
-        if (localNetId == sourcePlayerNetId)
+        if (localNetId == sourcePlayerNetId || !global::MultiplayerPropertyManager.MatchesRemote(sourcePlayerNetId))
             return;
 
         NetworkIdentity sourceIdentity;
@@ -4052,6 +4101,7 @@ static void Server_CullGuardOverflow(uint requesterNetId, Vector3 center, string
 
 IEnumerator Server_GuardOverflowWatchdog()
 {
+    Debug.Log($"[GUARDS][Retire] watchdog-start player={netId}");
     yield return new WaitForSeconds(2f);
 
     while (isServer && NetworkServer.active)
@@ -4080,6 +4130,7 @@ IEnumerator Server_GuardOverflowWatchdog()
         if (!checkedAnyPlayer)
             Server_CullGuardOverflow(0, Vector3.zero, "watchdog-no-player");
 
+        GuardRetirement.ServerTick();
         yield return new WaitForSeconds(SERVER_GUARD_OVERFLOW_WATCHDOG_SECONDS);
     }
 
@@ -4087,12 +4138,121 @@ IEnumerator Server_GuardOverflowWatchdog()
         serverGuardOverflowWatchdogOwner = null;
 }
 
+// City-watch membership is cleared by an explicit court/full-respawn event,
+// never by ownership changes or the Downed -> Alive revive transition.
+public void ResolveLocalGuardEncounter()
+{
+    if (!isLocalPlayer) return;
+    if (isServer) GuardHostility.ServerClearPlayer(netId);
+    else CmdResolveGuardEncounter();
+}
+
+[Command]
+void CmdResolveGuardEncounter()
+{
+    GuardHostility.ServerClearPlayer(netId);
+}
+
+public override void OnStopServer()
+{
+    GuardHostility.ServerClearPlayer(netId);
+    guardCooldownUntil.Remove(netId);
+    base.OnStopServer();
+}
+
+int ServerCountGuardTargetsInRange()
+{
+    int count = 0;
+    foreach (var go in Server_GetNetworkCityWatchGuards())
+    {
+        var guard = go.GetComponent<SetupDemoEnemy>();
+        if (guard != null && guard.IsGuardHostileTo(netId) &&
+            GuardHostility.IsInGuardRange(guard, this, 77.5f)) count++;
+    }
+    return count;
+}
+
+bool ServerHasGuardPursuingPlayer() => ServerCountGuardTargetsInRange() > 0;
+
+// Reuse existing city guards before consuming any physical spawn budget.
+// This includes guards pursuing a different offender; requester metadata is
+// deliberately unchanged so the original physical cap/watchdog still works.
+int ServerReuseCityGuards(int wanted, bool isInteriorAtRequest)
+{
+    if (wanted <= 0) return 0;
+    int reused = 0;
+    var guards = Server_GetNetworkCityWatchGuards();
+    int alreadyPursuing = 0;
+    foreach (var go in guards)
+    {
+        var guard = go.GetComponent<SetupDemoEnemy>();
+        if (guard != null && guard.IsGuardHostileTo(netId) &&
+            GuardHostility.IsInGuardRange(guard, this, 77.5f)) alreadyPursuing++;
+    }
+    wanted = Mathf.Min(wanted, Mathf.Max(0, SERVER_MAX_GUARDS_PER_REQUESTER - alreadyPursuing));
+    if (wanted == 0) return 0;
+    guards.Sort((a,b) => (a.transform.position - transform.position).sqrMagnitude.CompareTo(
+                          (b.transform.position - transform.position).sqrMagnitude));
+    foreach (var go in guards)
+    {
+        var guard = go.GetComponent<SetupDemoEnemy>();
+        var world = go.GetComponent<EnemyWorldPosition>();
+        if (guard == null || world == null || world.isInteriorSpawn != isInteriorAtRequest ||
+            guard.IsGuardHostileTo(netId) || guard.WasGuardPacifiedBy(netId) ||
+            !GuardHostility.IsInGuardRange(guard, this, 77.5f)) continue;
+        guard.ServerAddGuardTarget(netId, "crime-wave-reuse");
+        if (++reused >= wanted) break;
+    }
+    return reused;
+}
+
+[Command]
+public void CmdReuseCityGuards(bool isInteriorAtRequest)
+{
+    if (!isServer || LifeState != MultiplayerLifeState.Alive) return;
+    float now = Time.unscaledTime;
+    if (guardCooldownUntil.TryGetValue(netId, out float until) && now < until) return;
+    ServerReuseCityGuards(SERVER_MAX_GUARDS_PER_REQUESTER, isInteriorAtRequest);
+    guardCooldownUntil[netId] = now + SERVER_GUARD_COOLDOWN_SECONDS;
+}
+
+[Command]
+public void CmdRequestGuardWave(Vector3[] positions, Vector3[] forwards, bool isInteriorAtRequest, bool reinforcement, uint ticket)
+{
+    ConfirmServerGuardWave(positions, forwards, isInteriorAtRequest, reinforcement, ticket, null);
+}
+
+[Command]
+public void CmdRequestGuardWaveWithNpcConversions(Vector3[] positions, Vector3[] forwards, bool isInteriorAtRequest, bool reinforcement, uint ticket, bool[] convertMobileGuard)
+{
+    ConfirmServerGuardWave(positions, forwards, isInteriorAtRequest, reinforcement, ticket, convertMobileGuard);
+}
+
+[Server]
+private void ConfirmServerGuardWave(Vector3[] positions, Vector3[] forwards, bool isInteriorAtRequest, bool reinforcement, uint ticket, bool[] convertMobileGuard)
+{
+    // Recheck the relevant guard on the server in case the crime was resolved
+    // before a follow-up arrived. Do not rely on a global hostile flag.
+    int[] accepted = reinforcement && !ServerHasGuardPursuingPlayer()
+        ? new int[0] : ServerRequestGuardSpawnAtPositions(positions, forwards, isInteriorAtRequest, reinforcement, convertMobileGuard);
+    if (connectionToClient != null) TargetConfirmGuardWave(connectionToClient, ticket, accepted);
+}
+
+[TargetRpc]
+void TargetConfirmGuardWave(NetworkConnection target, uint ticket, int[] spawnedIndices)
+{
+    if (isLocalPlayer && GameManager.Instance != null && GameManager.Instance.PlayerEntity != null)
+        GameManager.Instance.PlayerEntity.ConfirmMultiplayerGuardWave(ticket, spawnedIndices);
+}
+
 // Spawn exactly one guard at pos/forward and stamp requester/interior BEFORE Spawn()
-GameObject Server_SpawnOneGuard(Vector3 pos, Vector3 forward, bool isInteriorAtRequest, uint requesterNetId)
+GameObject Server_SpawnOneGuard(Vector3 pos, Vector3 forward, bool isInteriorAtRequest, uint requesterNetId, bool convertMobileGuard = false)
 {
     Debug.Log($"[GUARDS] Server_SpawnOneGuard requested by={requesterNetId} pos={pos} interior={isInteriorAtRequest}");
 
-    GameObject[] guards = GameObjectHelper.CreateFoeGameObjects(pos, MobileTypes.Knight_CityWatch, 1);
+    GameObject[] guards = convertMobileGuard
+        ? GameObjectHelper.CreateConvertedCityGuard(pos)
+        : GameObjectHelper.CreateFoeGameObjects(pos, MobileTypes.Knight_CityWatch, 1);
     if (guards == null || guards.Length == 0 || guards[0] == null)
     {
         Debug.LogWarning("[GUARDS] Server_SpawnOneGuard FAILED: CreateFoeGameObjects returned null/empty.");
@@ -4119,6 +4279,15 @@ GameObject Server_SpawnOneGuard(Vector3 pos, Vector3 forward, bool isInteriorAtR
     if (ni.netId == 0)
         NetworkServer.Spawn(g);
 
+    var guardSetup = g.GetComponent<SetupDemoEnemy>();
+    if (convertMobileGuard && (guardSetup == null || ni.netId == 0 || !NetworkServer.spawned.ContainsKey(ni.netId)))
+    {
+        Debug.LogWarning("[GUARDS][Convert] replacement was not network-spawned; NPC removal declined");
+        if (ni.netId != 0 && NetworkServer.spawned.ContainsKey(ni.netId)) NetworkServer.Destroy(g);
+        else UnityEngine.Object.Destroy(g);
+        return null;
+    }
+    if (guardSetup != null) guardSetup.ServerAddGuardTarget(requesterNetId, "new-crime-guard");
     g.SetActive(true);
 
     Debug.Log($"[GUARDS] Server_SpawnOneGuard SPAWNED guard netId={ni.netId} requester={requesterNetId} at {g.transform.position}");
@@ -4133,7 +4302,13 @@ GameObject Server_SpawnOneGuard(Vector3 pos, Vector3 forward, bool isInteriorAtR
 [Command]
 public void CmdRequestGuardSpawnAtPositions(Vector3[] positions, Vector3[] forwards, bool isInteriorAtRequest)
 {
-    if (!isServer) return;
+    ServerRequestGuardSpawnAtPositions(positions, forwards, isInteriorAtRequest, false);
+}
+
+[Server]
+int[] ServerRequestGuardSpawnAtPositions(Vector3[] positions, Vector3[] forwards, bool isInteriorAtRequest, bool reinforcement, bool[] convertMobileGuard = null)
+{
+    if (!isServer || LifeState != MultiplayerLifeState.Alive) return new int[0];
 
     uint who = netId;
     float now = Time.unscaledTime;
@@ -4147,62 +4322,71 @@ public void CmdRequestGuardSpawnAtPositions(Vector3[] positions, Vector3[] forwa
     if (guardCooldownUntil.TryGetValue(who, out float until) && now < until)
     {
         Debug.Log($"[GUARDS] CmdRequestGuardSpawnAtPositions BLOCKED by cooldown (now={now}, until={until}) for={who}");
-        return;
+        return new int[0];
     }
 
+    int requested = Mathf.Min(positions != null ? positions.Length : 0,
+        forwards != null ? forwards.Length : 0, SERVER_MAX_GUARDS_PER_REQUESTER);
+    if (requested <= 0) return new int[0];
+    // Reinforcement conversion is not a new crime; don't turn unrelated passive
+    // guards hostile just because a previously hostile guard was in the area.
+    int reused = reinforcement ? 0 : ServerReuseCityGuards(SERVER_MAX_GUARDS_PER_REQUESTER, isInteriorAtRequest);
     int perRequesterExisting = Server_CountGuardsForRequester(who);
-    int perRequesterRemaining = Mathf.Max(0, SERVER_MAX_GUARDS_PER_REQUESTER - perRequesterExisting);
+    int perRequesterRemaining = Mathf.Max(0, SERVER_MAX_GUARDS_PER_REQUESTER -
+        Mathf.Max(perRequesterExisting, ServerCountGuardTargetsInRange()));
     Debug.Log($"[GUARDS] CmdRequestGuardSpawnAtPositions per-requester existing={perRequesterExisting}, remaining={perRequesterRemaining}");
     if (perRequesterRemaining <= 0)
     {
         guardCooldownUntil[who] = now + SERVER_GUARD_COOLDOWN_SECONDS * 0.5f;
         Debug.Log($"[GUARDS] CmdRequestGuardSpawnAtPositions ABORT: per-requester cap reached for={who}");
-        return;
+        return new int[0];
     }
 
-    int ask = Mathf.Min(
-        positions != null ? positions.Length : 0,
-        forwards  != null ? forwards.Length  : 0,
-        perRequesterRemaining
-    );
+    int ask = Mathf.Min(requested - reused, perRequesterRemaining);
     if (ask <= 0)
     {
         guardCooldownUntil[who] = now + SERVER_GUARD_COOLDOWN_SECONDS * 0.5f;
         Debug.Log($"[GUARDS] CmdRequestGuardSpawnAtPositions ABORT: ask={ask} (positions/forwards null or cap 0).");
-        return;
+        return new int[0];
     }
 
     // Optional area cap around request center
     Vector3 center = requestCenter;
     int areaExisting = Server_CountGuardsNear(center, SERVER_MAX_GUARDS_NEAR_RADIUS);
     int areaRemaining = Mathf.Max(0, SERVER_MAX_GUARDS_NEAR_COUNT - areaExisting);
-    int toSpawn = Mathf.Min(ask, areaRemaining > 0 ? areaRemaining : ask);
+    int toSpawn = Mathf.Max(0, Mathf.Min(ask, areaRemaining));
 
     Debug.Log($"[GUARDS] CmdRequestGuardSpawnAtPositions areaExisting={areaExisting}, areaRemaining={areaRemaining}, toSpawn={toSpawn}");
 
+    var acceptedIndices = new List<int>(toSpawn);
     for (int i = 0; i < toSpawn; i++)
     {
         Vector3 pos = positions[i];
         Vector3 fwd = forwards[i].sqrMagnitude < 1e-6f ? Vector3.forward : forwards[i].normalized;
 
-        // drop slightly to floor if possible (robustness)
-        if (Physics.Raycast(new Ray(pos + Vector3.up * 3f, Vector3.down), out RaycastHit hit, 6f))
+        bool replacingNpc = !isInteriorAtRequest && convertMobileGuard != null &&
+            i < convertMobileGuard.Length && convertMobileGuard[i];
+        // For real mobile-guard conversions retain the NPC's centre height.
+        // The creation helper will align it against non-actor ground before Spawn().
+        if (!replacingNpc && Physics.Raycast(new Ray(pos + Vector3.up * 3f, Vector3.down), out RaycastHit hit, 6f))
             pos = hit.point + Vector3.up * 0.1f;
 
-        Server_SpawnOneGuard(pos, fwd, isInteriorAtRequest, who);
+        if (Server_SpawnOneGuard(pos, fwd, isInteriorAtRequest, who, replacingNpc) != null)
+            acceptedIndices.Add(i);
     }
 
     Server_CullGuardOverflow(who, requestCenter, "post CmdRequestGuardSpawnAtPositions");
 
     guardCooldownUntil[who] = now + SERVER_GUARD_COOLDOWN_SECONDS;
     Debug.Log($"[GUARDS] CmdRequestGuardSpawnAtPositions DONE: spawned={toSpawn} for requester={who}, next allowed at={guardCooldownUntil[who]}");
+    return acceptedIndices.ToArray();
 }
 
 // ============= Legacy: “wave near requester” (kept; now enforces per-requester cap) =============
 [Command]
 public void CmdRequestGuardSpawn(bool immediateSpawn, Vector3 requesterPos, Vector3 requesterForward, bool isInteriorAtRequest)
 {
-    if (!isServer) return;
+    if (!isServer || LifeState != MultiplayerLifeState.Alive) return;
 
     uint who = netId;
     float now = Time.unscaledTime;
@@ -4218,9 +4402,12 @@ public void CmdRequestGuardSpawn(bool immediateSpawn, Vector3 requesterPos, Vect
         return;
     }
 
+    int want = immediateSpawn ? UnityEngine.Random.Range(2, 6) : UnityEngine.Random.Range(2, 4);
+    int reused = ServerReuseCityGuards(SERVER_MAX_GUARDS_PER_REQUESTER, isInteriorAtRequest);
     // per-requester cap
     int perRequesterExisting  = Server_CountGuardsForRequester(who);
-    int perRequesterRemaining = Mathf.Max(0, SERVER_MAX_GUARDS_PER_REQUESTER - perRequesterExisting);
+    int perRequesterRemaining = Mathf.Max(0, SERVER_MAX_GUARDS_PER_REQUESTER -
+        Mathf.Max(perRequesterExisting, ServerCountGuardTargetsInRange()));
     Debug.Log($"[GUARDS] CmdRequestGuardSpawn per-requester existing={perRequesterExisting}, remaining={perRequesterRemaining}");
     if (perRequesterRemaining <= 0)
     {
@@ -4235,8 +4422,7 @@ public void CmdRequestGuardSpawn(bool immediateSpawn, Vector3 requesterPos, Vect
     Debug.Log($"[GUARDS] CmdRequestGuardSpawn areaExisting={areaExisting}, areaRemaining={areaRemaining}");
 
     // roughly match classic counts but clamp by caps
-    int want   = immediateSpawn ? UnityEngine.Random.Range(2, 6) : UnityEngine.Random.Range(2, 4);
-    int budget = Mathf.Max(0, Mathf.Min(want, perRequesterRemaining, areaRemaining > 0 ? areaRemaining : want));
+    int budget = Mathf.Max(0, Mathf.Min(want - reused, perRequesterRemaining, areaRemaining));
     Debug.Log($"[GUARDS] CmdRequestGuardSpawn want={want}, budget={budget}");
     if (budget <= 0)
     {
@@ -4287,7 +4473,25 @@ static Vector3[] Server_BuildGuardRingPositions(Vector3 center, Vector3 forward,
 [Command]
 public void CmdSpawnCityGuard(Vector3 position, Vector3 forward, bool isInteriorAtRequest)
 {
-    if (!isServer) return;
+    ServerSpawnSingleCityGuard(position, forward, isInteriorAtRequest);
+}
+
+[Server]
+public GameObject ServerSpawnSingleCityGuard(Vector3 position, Vector3 forward, bool isInteriorAtRequest)
+{
+    return ServerSpawnSingleCityGuardCore(position, forward, isInteriorAtRequest, false);
+}
+
+[Server]
+public GameObject ServerSpawnConvertedCityGuard(Vector3 position, Vector3 forward)
+{
+    return ServerSpawnSingleCityGuardCore(position, forward, false, true);
+}
+
+[Server]
+private GameObject ServerSpawnSingleCityGuardCore(Vector3 position, Vector3 forward, bool isInteriorAtRequest, bool convertMobileGuard)
+{
+    if (!isServer || LifeState != MultiplayerLifeState.Alive) return null;
 
     uint who = netId;
     float now = Time.unscaledTime;
@@ -4300,16 +4504,17 @@ public void CmdSpawnCityGuard(Vector3 position, Vector3 forward, bool isInterior
     if (guardCooldownUntil.TryGetValue(who, out float until) && now < until)
     {
         Debug.Log($"[GUARDS] CmdSpawnCityGuard BLOCKED by cooldown (now={now}, until={until}) for={who}");
-        return;
+        return null;
     }
 
     // per-requester cap
     int perRequesterExisting  = Server_CountGuardsForRequester(who);
-    if (perRequesterExisting >= SERVER_MAX_GUARDS_PER_REQUESTER)
+    if (Mathf.Max(perRequesterExisting, ServerCountGuardTargetsInRange()) >= SERVER_MAX_GUARDS_PER_REQUESTER)
     {
         guardCooldownUntil[who] = now + SERVER_GUARD_COOLDOWN_SECONDS * 0.5f;
+        ServerReuseCityGuards(SERVER_MAX_GUARDS_PER_REQUESTER, isInteriorAtRequest);
         Debug.Log($"[GUARDS] CmdSpawnCityGuard ABORT: per-requester cap reached (existing={perRequesterExisting}) for={who}");
-        return;
+        return null;
     }
 
     // optional area cap
@@ -4317,20 +4522,23 @@ public void CmdSpawnCityGuard(Vector3 position, Vector3 forward, bool isInterior
     if (areaExisting >= SERVER_MAX_GUARDS_NEAR_COUNT)
     {
         guardCooldownUntil[who] = now + SERVER_GUARD_COOLDOWN_SECONDS * 0.5f;
+        ServerReuseCityGuards(SERVER_MAX_GUARDS_PER_REQUESTER, isInteriorAtRequest);
         Debug.Log($"[GUARDS] CmdSpawnCityGuard ABORT: area cap reached (existing={areaExisting}) at pos={position} for={who}");
-        return;
+        return null;
     }
 
-    // drop to floor a bit for robustness
-    if (Physics.Raycast(new Ray(position + Vector3.up * 3f, Vector3.down), out RaycastHit hit, 6f))
+    // Keep the existing raycast for ordinary guard spawns. Real NPC conversions
+    // must not raycast onto the still-live NPC shell.
+    if (!convertMobileGuard && Physics.Raycast(new Ray(position + Vector3.up * 3f, Vector3.down), out RaycastHit hit, 6f))
         position = hit.point + Vector3.up * 0.1f;
 
-    Server_SpawnOneGuard(position, forward.sqrMagnitude < 1e-6f ? Vector3.forward : forward.normalized, isInteriorAtRequest, who);
+    GameObject spawned = Server_SpawnOneGuard(position, forward.sqrMagnitude < 1e-6f ? Vector3.forward : forward.normalized, isInteriorAtRequest, who, convertMobileGuard);
 
     Server_CullGuardOverflow(who, position, "post CmdSpawnCityGuard");
 
     guardCooldownUntil[who] = now + SERVER_GUARD_COOLDOWN_SECONDS * 0.75f;
     Debug.Log($"[GUARDS] CmdSpawnCityGuard DONE for requester={who}, next allowed at={guardCooldownUntil[who]}");
+    return spawned;
 }
 
 

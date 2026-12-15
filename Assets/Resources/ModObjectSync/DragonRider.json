@@ -1,0 +1,55 @@
+{
+  "Profiles": [
+    {
+      "Id": "dragon-rider",
+      "ModTitle": "Dragon Rider",
+      "Rules": [
+        {
+          "Id": "dragonling",
+          "ObjectName": "DaggerfallBillboard [TEXTURE.289, Index=0]",
+          "Scope": "Exterior",
+          "Visual": "DaggerfallBillboard",
+          "Archive": 289,
+          "Record": 0,
+          "Motion": "Smooth",
+          "PreserveSourceParent": true,
+          "TrackOriginalParentLifetime": true,
+          "ColliderMode": "None",
+          "CarryLocalPlayer": false,
+          "VisibilityMetres": 250,
+          "PresentationSmoothingSeconds": 0.15,
+          "MaxPassengerStepMetres": 3,
+          "SyncActiveState": true,
+          "SyncParentActiveState": true,
+          "IncludeLights": false,
+          "IncludeAudio": false,
+          "SyncMaterials": false,
+          "InspectOnly": false
+        },
+        {
+          "Id": "alternate-dragon",
+          "ObjectName": "DragonRider_AltBillboard",
+          "Scope": "Exterior",
+          "Visual": "Custom",
+          "Archive": 0,
+          "Record": 0,
+          "Motion": "Smooth",
+          "PreserveSourceParent": true,
+          "TrackOriginalParentLifetime": true,
+          "ColliderMode": "None",
+          "CarryLocalPlayer": false,
+          "VisibilityMetres": 250,
+          "PresentationSmoothingSeconds": 0.15,
+          "MaxPassengerStepMetres": 3,
+          "SyncActiveState": true,
+          "SyncParentActiveState": true,
+          "IncludeLights": false,
+          "IncludeAudio": false,
+          "SyncMaterials": false,
+          "InspectOnly": false,
+          "FactoryId": "dragon-rider-alternate"
+        }
+      ]
+    }
+  ]
+}

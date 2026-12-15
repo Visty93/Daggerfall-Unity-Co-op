@@ -459,6 +459,8 @@ public class MobileNpcSync : NetworkBehaviour
 
         if (wasLocalSync)
         {
+            ReleaseReturnedGuardReservation();
+            pendingUnsyncedGuards.Clear();
             PopulationManager.OnMobileNPCEnable -= OnMobileNpcEnable;
             PopulationManager.OnMobileNPCDisable -= OnMobileNpcDisable;
             if (saveLoadSubscribed)
@@ -706,6 +708,307 @@ public class MobileNpcSync : NetworkBehaviour
 
         if (verboseLogging)
             Debug.Log("[MobileNpcSync] Rebuilt civilian sync after save load. exterior=" + isExterior + " loc=" + locationKey);
+    }
+
+    #endregion
+
+    #region Attacked mobile guard conversion
+
+    // Kept on the owner's server-side component, so simultaneous attacks on the
+    // same soft-synced NPC cannot create two replacements. NPC ids are never
+    // reused within that owner's lifetime; prune old entries to bound memory.
+    readonly Dictionary<string, float> acceptedGuardShells = new Dictionary<string, float>();
+    uint nextAttackedGuardTicket;
+    struct PendingUnsyncedGuard
+    {
+        public MobilePersonNPC npc;
+        public Vector3 position;
+        public Vector3 impact;
+        public string location;
+    }
+    readonly Dictionary<uint, PendingUnsyncedGuard> pendingUnsyncedGuards = new Dictionary<uint, PendingUnsyncedGuard>();
+
+    public static GameObject RequestAttackedGuardConversion(MobilePersonNPC npc, Vector3 impactPosition)
+    {
+        if (!NetworkClient.active || !npc || !npc.IsGuard || GuardHostility.IsLocalFullRespawnInProgress())
+            return null;
+        PlayerMultiplayer player = PlayerMultiplayer.GetLocalPlayer();
+        MobileNpcSync instance = player ? player.GetComponent<MobileNpcSync>() : null;
+        if (!instance || !instance.isLocalPlayer || !instance.IsLocalPlayerInExterior() ||
+            GameManager.Instance.PlayerEntity.Arrested || GameManager.Instance.PlayerEntity.InPrison)
+        {
+            Debug.LogWarning("[GUARDS][Convert] weapon conversion refused: no eligible local requester");
+            return null;
+        }
+        return instance.RequestAttackedGuard(npc, impactPosition);
+    }
+
+    GameObject RequestAttackedGuard(MobilePersonNPC npc, Vector3 impactPosition)
+    {
+        string ownerId = string.Empty, location = string.Empty;
+        int npcId = 0;
+        if (CanUseLocalSync())
+        {
+            LocalRecord local;
+            if (!localRecordsByNpc.TryGetValue(npc, out local))
+            {
+                ScanExistingLocalMobiles();
+                localRecordsByNpc.TryGetValue(npc, out local);
+            }
+            if (local != null && !local.deathSent)
+            {
+                ownerId = LocalPlayerId();
+                location = local.locationKey;
+                npcId = local.npcId;
+            }
+            else
+            {
+                foreach (RemoteRecord remote in remoteGhosts.Values)
+                {
+                    if (remote != null && remote.npc == npc && !remote.deathSent && !remote.disabled)
+                    {
+                        ownerId = remote.ownerPlayerId;
+                        location = remote.locationKey;
+                        npcId = remote.npcId;
+                        break;
+                    }
+                }
+            }
+        }
+        // Without an exported identity only a genuine local population item can
+        // use the fallback. Never treat an unidentified remote ghost as local.
+        if (npcId <= 0)
+        {
+            var manager = npc.Motor && npc.Motor.cityNavigation ?
+                npc.Motor.cityNavigation.GetComponent<PopulationManager>() : null;
+            bool foundLocal = false;
+            if (manager)
+                foreach (var item in manager.PopulationPool)
+                    if (item.active && item.npc == npc) { foundLocal = true; break; }
+            if (!foundLocal)
+            {
+                Debug.LogWarning("[GUARDS][Convert] unregistered guard shell; leaving NPC intact");
+                return null;
+            }
+            ownerId = string.Empty;
+            location = GetCurrentExteriorLocationKey();
+        }
+
+        Vector3 position = npc.transform.position;
+        Vector3 impactOffset = impactPosition - position;
+        Debug.Log($"[GUARDS][Convert] weapon hit requester={netId} isGuard={npc.IsGuard} owner={ownerId} loc={location} npc={npcId} pos={position}");
+        if (isServer)
+        {
+            GameObject guard = ServerConvertAttackedGuard(ownerId, location, npcId,
+                position, npc.transform.forward, impactOffset, false);
+            if (guard && npcId <= 0 && npc.Motor)
+                npc.Motor.gameObject.SetActive(false);
+            return guard;
+        }
+
+        uint ticket = 0;
+        if (npcId <= 0)
+        {
+            foreach (var pending in pendingUnsyncedGuards.Values)
+                if (pending.npc == npc) return null;
+            ticket = ++nextAttackedGuardTicket;
+            if (ticket == 0) ticket = ++nextAttackedGuardTicket;
+            pendingUnsyncedGuards[ticket] = new PendingUnsyncedGuard
+            {
+                npc = npc, position = position, impact = impactPosition, location = location
+            };
+            StartCoroutine(ExpireUnsyncedGuardRequest(ticket));
+        }
+        CmdConvertAttackedGuard(ownerId, location, npcId, position, npc.transform.forward, impactOffset, ticket);
+        return null;
+    }
+
+    IEnumerator ExpireUnsyncedGuardRequest(uint ticket)
+    {
+        yield return new WaitForSecondsRealtime(10f);
+        pendingUnsyncedGuards.Remove(ticket);
+    }
+
+    [Command]
+    void CmdConvertAttackedGuard(string ownerId, string location, int npcId,
+        Vector3 position, Vector3 forward, Vector3 impactOffset, uint ticket)
+    {
+        GameObject guard = ServerConvertAttackedGuard(ownerId, location, npcId, position, forward, impactOffset, true);
+        if (ticket != 0 && connectionToClient != null)
+            TargetConfirmUnsyncedGuard(connectionToClient, ticket, guard != null);
+    }
+
+    [Server]
+    GameObject ServerConvertAttackedGuard(string ownerId, string location, int npcId,
+        Vector3 position, Vector3 forward, Vector3 impactOffset, bool showBlood)
+    {
+        PlayerMultiplayer player = GetComponent<PlayerMultiplayer>();
+        if (!player || player.LifeState != PlayerMultiplayer.MultiplayerLifeState.Alive)
+        {
+            Debug.Log($"[GUARDS][Convert] weapon result requester={netId} accepted=False reason=requester-not-alive");
+            return null;
+        }
+        // The same server guard caps and cooldown still apply. A refusal must
+        // not issue a terminal NPC removal (or play a false civilian death).
+        MobileNpcSync owner = null;
+        string key = string.Empty;
+        if (npcId > 0)
+        {
+            uint ownerNetId;
+            NetworkIdentity ownerIdentity;
+            if (!OptionsMultiplayer.mobileNpcSync || !uint.TryParse(ownerId, out ownerNetId) ||
+                !NetworkServer.spawned.TryGetValue(ownerNetId, out ownerIdentity) || !ownerIdentity)
+            {
+                Debug.Log($"[GUARDS][Convert] weapon result requester={netId} owner={ownerId} npc={npcId} accepted=False reason=missing-owner-or-sync-disabled");
+                return null;
+            }
+            owner = ownerIdentity.GetComponent<MobileNpcSync>();
+            if (!owner || (owner != this && (!npcPopulationExteriorActive ||
+                !owner.npcPopulationExteriorActive || npcPopulationLocationMapId != owner.npcPopulationLocationMapId)))
+            {
+                Debug.Log($"[GUARDS][Convert] weapon result requester={netId} owner={ownerId} npc={npcId} accepted=False reason=owner-not-in-same-town");
+                return null;
+            }
+            key = MakeLocalNetKey(location, npcId);
+            float now = Time.realtimeSinceStartup;
+            var expired = new List<string>();
+            foreach (var entry in owner.acceptedGuardShells)
+                if (entry.Value < now) expired.Add(entry.Key);
+            foreach (string oldKey in expired) owner.acceptedGuardShells.Remove(oldKey);
+            if (owner.acceptedGuardShells.ContainsKey(key))
+            {
+                Debug.Log($"[GUARDS][Convert] duplicate weapon conversion ignored owner={ownerId} npc={npcId}");
+                return null;
+            }
+        }
+        GameObject guard = player.ServerSpawnConvertedCityGuard(position, forward);
+        if (guard)
+        {
+            NetworkIdentity replacement = guard.GetComponent<NetworkIdentity>();
+            if (!replacement || replacement.netId == 0 || !NetworkServer.spawned.ContainsKey(replacement.netId))
+                guard = null;
+        }
+        Debug.Log($"[GUARDS][Convert] weapon result requester={netId} owner={ownerId} npc={npcId} accepted={(guard != null)}");
+        if (!guard) return null;
+        if (owner)
+        {
+            owner.acceptedGuardShells[key] = Time.realtimeSinceStartup + 60f;
+            // Exactly one terminal packet, after the replacement has spawned.
+            // An empty reporter id includes the attacker's blood effect (pure client).
+            string reporter = showBlood ? string.Empty : netId.ToString();
+            RpcMobileNpcWeaponRemoval(ownerId, location, npcId, false, true, impactOffset, reporter);
+            // Host needs the local shell gone before applying its ordinary weapon damage.
+            if (isLocalPlayer && NetworkClient.active && localInstance)
+                localInstance.ApplyTerminalMobileNpcRemoval(ownerId, location, npcId,
+                    false, true, impactOffset, reporter);
+        }
+        return guard;
+    }
+
+    [TargetRpc]
+    void TargetConfirmUnsyncedGuard(NetworkConnection target, uint ticket, bool accepted)
+    {
+        PendingUnsyncedGuard pending;
+        if (!isLocalPlayer || !pendingUnsyncedGuards.TryGetValue(ticket, out pending)) return;
+        pendingUnsyncedGuards.Remove(ticket);
+        if (!accepted || !pending.npc || !pending.npc.IsGuard || !pending.npc.isActiveAndEnabled ||
+            !IsLocalPlayerInExterior() || pending.location != GetCurrentExteriorLocationKey() ||
+            (pending.npc.transform.position - pending.position).sqrMagnitude > 9f) return;
+        ShowMobileNpcBlood(pending.npc, pending.impact);
+        if (pending.npc.Motor) pending.npc.Motor.gameObject.SetActive(false);
+    }
+
+    #endregion
+
+    #region Returned city guards
+
+    private uint pendingReturnedGuardTicket;
+    private PopulationManager pendingReturnedGuardManager;
+
+    [TargetRpc]
+    public void TargetPrepareReturnedGuard(NetworkConnection target, uint ticket, uint guardNetId,
+        int worldX, int worldZ, int expectedMapId)
+    {
+        bool prepared = false;
+        string reason = "local-sync-disabled-or-reservation-busy-or-respawning";
+        if (CanUseLocalSync() && pendingReturnedGuardTicket == 0 &&
+            !GuardHostility.IsLocalFullRespawnInProgress())
+        {
+            try
+            {
+                var gm = GameManager.Instance;
+                var loc = gm.StreamingWorld.CurrentPlayerLocationObject;
+                var manager = loc ? loc.GetComponent<PopulationManager>() : null;
+                NetworkIdentity guardIdentity;
+                reason = "location-or-player-state-or-guard-not-visible";
+                if (manager && loc.Summary.MapID == expectedMapId &&
+                    gm.PlayerEntity != null && !gm.PlayerEntity.Arrested && !gm.PlayerEntity.InPrison &&
+                    gm.PlayerEntity.CurrentHealth > 0 &&
+                    NetworkClient.spawned.TryGetValue(guardNetId, out guardIdentity) && guardIdentity)
+                {
+                    var guard = guardIdentity.GetComponent<SetupDemoEnemy>();
+                    var motor = guardIdentity.GetComponent<EnemyMotor>();
+                    reason = "guard-not-passive-or-simulator-busy";
+                    if (guard && guard.IsManagedCityGuard && !guard.HasGuardTargets &&
+                        !guard.SyncedMotorIsHostile && motor && !motor.IsHostile && !motor.IsGuardBusyForRetirement)
+                    {
+                        reason = "population-or-navigation-declined";
+                        prepared = manager.TryPrepareReturnedGuard(ticket, worldX, worldZ, guard.transform.position);
+                        if (prepared) reason = "prepared";
+                        if (prepared)
+                        {
+                            pendingReturnedGuardTicket = ticket;
+                            pendingReturnedGuardManager = manager;
+                            StartCoroutine(ExpireReturnedGuardReservation(ticket));
+                        }
+                    }
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogWarning($"[GUARDS][Retire] prepare exception ticket={ticket}: {ex.Message}");
+                ReleaseReturnedGuardReservation();
+                prepared = false;
+            }
+        }
+        Debug.Log($"[GUARDS][Retire] owner={netId} guard={guardNetId} ticket={ticket} prepared={prepared} reason={reason}");
+        if (isLocalPlayer && NetworkClient.isConnected) CmdReturnedGuardPrepared(ticket, prepared);
+    }
+
+    [Command]
+    void CmdReturnedGuardPrepared(uint ticket, bool prepared)
+    {
+        GuardRetirement.ServerPrepared(this, ticket, prepared);
+    }
+
+    [TargetRpc]
+    public void TargetFinishReturnedGuard(NetworkConnection target, uint ticket, bool commit)
+    {
+        if (!isLocalPlayer || pendingReturnedGuardTicket != ticket) return;
+        var manager = pendingReturnedGuardManager;
+        pendingReturnedGuardTicket = 0;
+        pendingReturnedGuardManager = null;
+        if (manager)
+            manager.CompleteReturnedGuard(ticket, commit);
+    }
+
+    IEnumerator ExpireReturnedGuardReservation(uint ticket)
+    {
+        yield return new WaitForSecondsRealtime(15f);
+        if (pendingReturnedGuardTicket == ticket)
+        {
+            ReleaseReturnedGuardReservation();
+            Debug.LogWarning($"[GUARDS][Retire] owner reservation timed out ticket={ticket}");
+        }
+    }
+
+    void ReleaseReturnedGuardReservation()
+    {
+        uint ticket = pendingReturnedGuardTicket;
+        var manager = pendingReturnedGuardManager;
+        pendingReturnedGuardTicket = 0;
+        pendingReturnedGuardManager = null;
+        if (ticket != 0 && manager) manager.CompleteReturnedGuard(ticket, false);
     }
 
     #endregion
@@ -2844,6 +3147,8 @@ public class MobileNpcSync : NetworkBehaviour
 
     void ClearLocalGhostsAndOwnedRecordsForNonExterior(bool broadcastOwnerClear)
     {
+        pendingUnsyncedGuards.Clear();
+        ReleaseReturnedGuardReservation();
         if (broadcastOwnerClear && NetworkClient.isConnected)
             CmdMobileNpcOwnerLeftExterior(LocalPlayerId());
 
@@ -3155,6 +3460,7 @@ public class MobileNpcSync : NetworkBehaviour
             instance.RemoveRemoteGhost(ownerPlayerId, locationKey, npcId);
         }
 
+        Debug.Log($"[GUARDS][Convert] ordinary weapon removal requester={instance.netId} owner={ownerPlayerId} loc={locationKey} npc={npcId} markDead={markDead}");
         if (shouldSend)
         {
             instance.CmdMobileNpcWeaponRemoval(

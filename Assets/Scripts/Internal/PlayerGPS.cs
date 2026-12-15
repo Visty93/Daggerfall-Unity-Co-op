@@ -335,7 +335,8 @@ namespace DaggerfallWorkshop
 
                 // Clear non-permanent scenes from cache, unless going to/from owned ship
                 DFPosition shipCoords = DaggerfallBankManager.GetShipCoords();
-                if (shipCoords == null || (!(pos.X == shipCoords.X && pos.Y == shipCoords.Y) && !(lastMapPixelX == shipCoords.X && lastMapPixelY == shipCoords.Y)))
+                if (!global::MultiplayerPropertyManager.IsGuestShipTravel(pos.X, pos.Y, lastMapPixelX, lastMapPixelY) &&
+                    (shipCoords == null || (!(pos.X == shipCoords.X && pos.Y == shipCoords.Y) && !(lastMapPixelX == shipCoords.X && lastMapPixelY == shipCoords.Y))))
                     SaveLoadManager.ClearSceneCache(false);
 
                 lastMapPixelX = pos.X;

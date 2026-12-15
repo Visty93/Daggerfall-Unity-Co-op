@@ -485,6 +485,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
             if (!global::TimeCatcher.ShouldSuppressLocalTimeJump)
                 DaggerfallUnity.WorldTime.DaggerfallDateTime.RaiseTime(240 * 60);
             playerEntity.CrimeCommitted = Entity.PlayerEntity.Crimes.None;
+            playerEntity.ResolveMultiplayerGuardEncounter();
             if (repositionPlayer)
                 PositionPlayerAtLocationEntrance();
             GameManager.Instance.ClearEnemies();

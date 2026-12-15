@@ -3643,7 +3643,9 @@ namespace DaggerfallWorkshop.Game
 
                 public static string Execute(params string[] args)
                 {
-                    GameManager.Instance.TalkManager.consoleCommand_NPCBehaviorOverride |= NPCBehaviors.KnowEverything;
+                    var talk = GameManager.Instance.TalkManager;
+                    Wenzil.Console.ConsoleCheatState.Set(talk, "NPCBehaviorOverride", () => talk.consoleCommand_NPCBehaviorOverride,
+                        value => talk.consoleCommand_NPCBehaviorOverride = value, talk.consoleCommand_NPCBehaviorOverride | NPCBehaviors.KnowEverything);
                     return "NPCS know everything now";
                 }
             }
@@ -3657,7 +3659,9 @@ namespace DaggerfallWorkshop.Game
 
                 public static string Execute(params string[] args)
                 {
-                    GameManager.Instance.TalkManager.consoleCommand_NPCBehaviorOverride &= ~(NPCBehaviors.KnowEverything);
+                    var talk = GameManager.Instance.TalkManager;
+                    Wenzil.Console.ConsoleCheatState.Set(talk, "NPCBehaviorOverride", () => talk.consoleCommand_NPCBehaviorOverride,
+                        value => talk.consoleCommand_NPCBehaviorOverride = value, talk.consoleCommand_NPCBehaviorOverride & ~NPCBehaviors.KnowEverything);
                     return "NPCS know the usual stuff now";
                 }
             }
@@ -3675,7 +3679,9 @@ namespace DaggerfallWorkshop.Game
                         byte newMode = 0;
                         if (byte.TryParse(args[0], out newMode))
                         {
-                            GameManager.Instance.TalkManager.consoleCommand_NPCBehaviorOverride = (NPCBehaviors)newMode;
+                            var talk = GameManager.Instance.TalkManager;
+                            Wenzil.Console.ConsoleCheatState.Set(talk, "NPCBehaviorOverride", () => talk.consoleCommand_NPCBehaviorOverride,
+                                value => talk.consoleCommand_NPCBehaviorOverride = value, (NPCBehaviors)newMode);
                         }
                     }
 

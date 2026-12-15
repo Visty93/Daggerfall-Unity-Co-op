@@ -158,6 +158,8 @@ public class FakeExteriorForTransparentWindowsPlayer : NetworkBehaviour
         public bool enabled;
         public bool drawHeightmap;
         public bool drawTreesAndFoliage;
+        public float detailObjectDistance;
+        public float detailObjectDensity;
     }
 
     private void Awake()
@@ -275,7 +277,7 @@ public class FakeExteriorForTransparentWindowsPlayer : NetworkBehaviour
     private void OnApplicationQuit()
     {
         if (wasEverLocalPlayer)
-            RestoreHiddenSourceVisuals("application quit");
+            CleanupLocalFakeExterior("application quit");
     }
 
     private bool IsMultiplayerActive()
@@ -851,6 +853,8 @@ public class FakeExteriorForTransparentWindowsPlayer : NetworkBehaviour
             dstTerrain.drawHeightmap = srcTerrain.drawHeightmap;
             dstTerrain.heightmapPixelError = srcTerrain.heightmapPixelError;
             dstTerrain.basemapDistance = srcTerrain.basemapDistance;
+            dstTerrain.detailObjectDistance = srcTerrain.detailObjectDistance;
+            dstTerrain.detailObjectDensity = srcTerrain.detailObjectDensity;
             dstTerrain.enabled = true;
 
             // Intentionally no TerrainCollider.
@@ -943,17 +947,20 @@ public class FakeExteriorForTransparentWindowsPlayer : NetworkBehaviour
             if (skipNetworkAndPlayerObjects && HasNetworkOrPlayerComponentInParents(t.transform))
                 continue;
 
+            LogTerrainState("before hide", t);
             hiddenTerrains.Add(new TerrainRestoreState
             {
                 terrain = t,
                 enabled = t.enabled,
                 drawHeightmap = t.drawHeightmap,
-                drawTreesAndFoliage = t.drawTreesAndFoliage
+                drawTreesAndFoliage = t.drawTreesAndFoliage,
+                detailObjectDistance = t.detailObjectDistance,
+                detailObjectDensity = t.detailObjectDensity
             });
 
+            // Hide the visuals without unregistering the original Terrain component.
             t.drawHeightmap = false;
             t.drawTreesAndFoliage = false;
-            t.enabled = false;
             count++;
         }
 
@@ -962,8 +969,10 @@ public class FakeExteriorForTransparentWindowsPlayer : NetworkBehaviour
 
     private void CleanupLocalFakeExterior(string reason)
     {
-        RestoreHiddenSourceVisuals(reason);
+        // Destroy() is deferred until the end of the frame. Deactivate the fake
+        // hierarchy first, so its terrains stop rendering before originals return.
         DestroyFakeRootOnly(reason);
+        RestoreHiddenSourceVisuals(reason);
     }
 
     private void RestoreHiddenSourceVisuals(string reason)
@@ -988,9 +997,18 @@ public class FakeExteriorForTransparentWindowsPlayer : NetworkBehaviour
             TerrainRestoreState state = hiddenTerrains[i];
             if (state.terrain != null)
             {
-                state.terrain.enabled = state.enabled;
-                state.terrain.drawHeightmap = state.drawHeightmap;
-                state.terrain.drawTreesAndFoliage = state.drawTreesAndFoliage;
+                Terrain terrain = state.terrain;
+                terrain.detailObjectDistance = state.detailObjectDistance;
+                terrain.detailObjectDensity = state.detailObjectDensity;
+                terrain.drawHeightmap = state.drawHeightmap;
+                terrain.drawTreesAndFoliage = state.drawTreesAndFoliage;
+                if (terrain.enabled != state.enabled)
+                    terrain.enabled = state.enabled;
+
+                if (terrain.isActiveAndEnabled && terrain.terrainData != null)
+                    terrain.Flush();
+
+                LogTerrainState("after restore (" + reason + ")", terrain);
                 restoredTerrains++;
             }
         }
@@ -1001,12 +1019,33 @@ public class FakeExteriorForTransparentWindowsPlayer : NetworkBehaviour
             Log("Restored source exterior visuals: " + reason + " renderers=" + restoredRenderers + " terrains=" + restoredTerrains);
     }
 
+    private void LogTerrainState(string phase, Terrain terrain)
+    {
+        if (!verboseLogging || terrain == null)
+            return;
+
+        TerrainData data = terrain.terrainData;
+        DetailPrototype[] prototypes = data != null ? data.detailPrototypes : null;
+        Debug.Log("[FakeExteriorTW][Terrain] " + phase +
+            " name=" + terrain.name + " id=" + terrain.GetInstanceID() +
+            " data=" + (data != null ? data.GetInstanceID().ToString() : "none") +
+            " pos=" + terrain.transform.position +
+            " active=" + terrain.gameObject.activeInHierarchy +
+            " enabled=" + terrain.enabled +
+            " heightmap=" + terrain.drawHeightmap +
+            " foliage=" + terrain.drawTreesAndFoliage +
+            " detailDistance=" + terrain.detailObjectDistance +
+            " detailDensity=" + terrain.detailObjectDensity +
+            " detailPrototypes=" + (prototypes != null ? prototypes.Length : 0));
+    }
+
     private bool orphanCleanupChecked;
 
     private void DestroyFakeRootOnly(string reason)
     {
         if (fakeRoot != null)
         {
+            fakeRoot.SetActive(false);
             Destroy(fakeRoot);
             fakeRoot = null;
             Log("Destroyed fake exterior: " + reason);
@@ -1020,6 +1059,7 @@ public class FakeExteriorForTransparentWindowsPlayer : NetworkBehaviour
         GameObject existing = GameObject.Find(FakeRootName);
         if (existing != null)
         {
+            existing.SetActive(false);
             Destroy(existing);
             Log("Destroyed orphan fake exterior root: " + reason);
         }

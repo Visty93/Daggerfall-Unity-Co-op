@@ -451,6 +451,7 @@ public sealed class WorldContainerSync : MonoBehaviour
 
     static string CurrentInteriorArea()
     {
+        if (MultiplayerPropertyManager.IsScoped) return null;
         if (GameManager.Instance == null || GameManager.Instance.PlayerEnterExit == null ||
             GameManager.Instance.PlayerGPS == null) return null;
         var ee = GameManager.Instance.PlayerEnterExit;
@@ -502,12 +503,48 @@ public sealed class WorldContainerSync : MonoBehaviour
         return "w:" + Math.Round(wx / 80.0) + ":" + Math.Round(wz / 80.0);
     }
 
+    // A deed's furniture is persistent character storage, not first-loader loot.
+    // Use the same ownership predicate as vanilla furniture activation, and only
+    // inspect the current local building root (never retained remote interiors).
+    public static bool IsPrivateOwnedFurniture(DaggerfallLoot loot)
+    {
+        if (loot == null || loot.ContainerType != LootContainerTypes.HouseContainers ||
+            GameManager.Instance == null || GameManager.Instance.PlayerEnterExit == null ||
+            GameManager.Instance.PlayerGPS == null)
+            return false;
+        var ee = GameManager.Instance.PlayerEnterExit;
+        if (!ee.IsPlayerInsideBuilding || ee.Interior == null ||
+            !loot.transform.IsChildOf(ee.Interior.transform))
+            return false;
+        if (global::MultiplayerPropertyManager.IsScoped || global::MultiplayerPropertyManager.IsOwnedLayout(ee.BuildingDiscoveryData.buildingKey))
+            return true;
+        if (ee.BuildingType == DFLocation.BuildingTypes.Ship && DaggerfallBankManager.OwnsShip)
+            return true;
+        // Match vanilla's deed check. Guard the brief period before location
+        // data is valid on load/teleport (the snapshot path also waits for load).
+        var gps = GameManager.Instance.PlayerGPS;
+        if (!gps.HasCurrentLocation) return false;
+        int region = gps.CurrentLocation.RegionIndex;
+        var houses = DaggerfallBankManager.Houses;
+        return region >= 0 && region < houses.Length && houses[region] != null &&
+               ee.BuildingDiscoveryData.buildingKey > 0 &&
+               houses[region].buildingKey == ee.BuildingDiscoveryData.buildingKey && houses[region].mapID == gps.CurrentMapID;
+    }
+
+    // Do not apply a previous scene/character's furniture payload during load.
+    public static bool RejectSharedFurnitureSnapshot(DaggerfallLoot loot)
+    {
+        return IsPrivateOwnedFurniture(loot) ||
+               (loot != null && loot.ContainerType == LootContainerTypes.HouseContainers &&
+                SaveLoadManager.HasInstance && SaveLoadManager.Instance.LoadInProgress);
+    }
+
     // Strict allow-list: corpse, dropped loot, quest corpse, and shop shelves never
     // enter this subsystem or its location/presence lifecycle.
     static bool IsNativeEligible(DaggerfallLoot loot)
     {
-        return loot != null && !loot.playerOwned && !loot.customDrop &&
-               loot.corpseQuestUID == 0 &&
+        return !MultiplayerPropertyManager.IsScoped && loot != null && !loot.playerOwned && !loot.customDrop &&
+               !IsPrivateOwnedFurniture(loot) && loot.corpseQuestUID == 0 &&
                loot.GetComponent<QuestResourceBehaviour>() == null &&
                (loot.ContainerType == LootContainerTypes.RandomTreasure ||
                 loot.ContainerType == LootContainerTypes.HouseContainers);
@@ -886,6 +923,22 @@ public sealed class WorldContainerSync : MonoBehaviour
     /// <summary>PlayerActivate guard: never allow interaction before the first snapshot.</summary>
     public static bool AllowActivate(DaggerfallLoot loot, Action onFirstHouseStocked = null, Action onReady = null)
     {
+        if (MultiplayerPropertyStorage.IsBound(loot)) return true;
+        // Personal furniture always uses vanilla's local inventory path. If an
+        // old shared binding survives a purchase or save transition, let its
+        // pending transaction settle and detach before opening the inventory.
+        if (NetworkClient.active && IsPrivateOwnedFurniture(loot))
+        {
+            var sync = loot.GetComponent<LootMultiplayer>();
+            if (sync != null)
+            {
+                if (!sync.EditPending)
+                    LootCatcher.UnbindWorldContainer(sync.lootId, loot);
+                DaggerfallUI.AddHUDText("Personal storage is being released from multiplayer loot. Please try again.");
+                return false;
+            }
+            return true;
+        }
         // Until the server option arrives, do not allow a client to open a
         // locally stocked world container that the server might be sharing.
         // This does NOT block enemy corpses, drops, shop shelves, or SP play.
@@ -1485,7 +1538,8 @@ public sealed class WorldContainerSync : MonoBehaviour
 
     public static bool IsBound(DaggerfallLoot loot)
     {
-        if (!WorldContainerPolicy.Enabled || !Connected || instance == null || loot == null) return false;
+        if (!WorldContainerPolicy.Enabled || !Connected || instance == null || loot == null ||
+            IsPrivateOwnedFurniture(loot)) return false;
         foreach (var c in instance.localContainers.Values)
             if (c.Loot == loot && c.Ready) return true;
         foreach (var c in instance.localExterior.Values)
@@ -1573,7 +1627,8 @@ public sealed class WorldContainerSync : MonoBehaviour
                 RequestCamp(camp);
         }
         foreach (var pair in new List<KeyValuePair<string, LocalContainer>>(localContainers))
-            if (pair.Value.Loot == null || pair.Value.Area != area)
+            if (pair.Value.Loot == null || pair.Value.Area != area ||
+                IsPrivateOwnedFurniture(pair.Value.Loot))
             {
                 var sync = pair.Value.Loot != null ? pair.Value.Loot.GetComponent<LootMultiplayer>() : null;
                 if (sync != null && sync.EditPending) continue;
@@ -1766,7 +1821,7 @@ public sealed class WorldContainerSync : MonoBehaviour
 
     void SendNativeRequest(LocalContainer c)
     {
-        if (!Connected || c.Loot == null) return;
+        if (!Connected || c.Loot == null || !IsNativeEligible(c.Loot)) return;
         string items = LootCatcher.SerializeLootItems(c.Loot);
         if (items.Length > MaxItemsText) return;
         c.LastRequest = Time.realtimeSinceStartup;
@@ -2027,7 +2082,11 @@ public sealed class WorldContainerSync : MonoBehaviour
         if (!Connected || m.items == null || m.items.Length > MaxItemsText || m.lootId == 0) return;
         LocalContainer c;
         if (!localContainers.TryGetValue(m.key, out c) || c.Area != m.area || c.Loot == null ||
-            CurrentInteriorArea() != m.area || !IsInCurrentNativeRoot(c.Loot)) return;
+            CurrentInteriorArea() != m.area || !IsInCurrentNativeRoot(c.Loot) ||
+            !IsNativeEligible(c.Loot)) return;
+        // The bank deed and the scene inventory may still be restoring. A
+        // furniture reply from the previous character must not overwrite them.
+        if (RejectSharedFurnitureSnapshot(c.Loot)) return;
         if (LootCatcher.BindWorldContainer(m.lootId, m.version, c.Loot, m.items))
         {
             c.Ready = true;

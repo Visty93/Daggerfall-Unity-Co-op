@@ -246,8 +246,8 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         private void ShipButton_OnMouseClick(BaseScreenComponent sender, Vector2 position) {
             // Teleport to your ship, or back.
-            GameManager.Instance.TransportManager.TransportMode = TransportModes.Ship;
             CloseWindow();
+            GameManager.Instance.TransportManager.TransportMode = TransportModes.Ship;
         }
 
         private void ShipButton_OnKeyboardEvent(BaseScreenComponent sender, Event keyboardEvent)
@@ -255,8 +255,8 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
             if (keyboardEvent.type == EventType.KeyUp)
             {
                 // Teleport to your ship, or back.
-                GameManager.Instance.TransportManager.TransportMode = TransportModes.Ship;
                 CloseWindow();
+                GameManager.Instance.TransportManager.TransportMode = TransportModes.Ship;
             }
         }
 

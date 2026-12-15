@@ -132,6 +132,13 @@ namespace DaggerfallWorkshop.Game
         DaggerfallFont customFont = null; // custom font used so that the Texture2D texture of the textlabel which is used for nameplates will have yellow colored text in it
 
         GameObject gameObjectBuildingNameplates = null; // parent gameobject for all building name plates
+        Dictionary<int,string> propertyMapLabels = new Dictionary<int,string>();
+        HashSet<int> propertyMapOwnBuildings = new HashSet<int>();
+        Mesh propertyMarkerMesh;
+        Material propertyMarkerOwnMaterial;
+        Material propertyMarkerPartyMaterial;
+        static readonly Color PropertyOwnColor = new Color(0.35f, 0.94f, 0.52f);
+        static readonly Color PropertyPartyColor = new Color(0.32f, 0.70f, 1f);
 
         //GameObject popUpNameplate = null; // the pop-up nameplate used to expand "*" nameplates
 
@@ -492,6 +499,7 @@ namespace DaggerfallWorkshop.Game
 
         void OnDestroy()
         {
+            DestroyPropertyMapResources();
             // important that transition events/delegates are destroyed in OnDestroy() instead of OnDisable (since exteriorAutomap gameobject is disabled when going indoors and enabled when going outdoors)
             PlayerGPS.OnMapPixelChanged -= OnMapPixelChanged;
             PlayerEnterExit.OnTransitionExterior -= OnTransitionToExterior;
@@ -659,9 +667,62 @@ namespace DaggerfallWorkshop.Game
             }
         }
 
+        // Called by the map window on a real-time interval, including while the game is paused.
+        // Rebuild only if ownership, party membership, or the displayed owner name changed.
+        public bool RefreshPropertyMapLabels()
+        {
+            if (!location.Loaded || gameObjectBuildingNameplates == null || buildingNameplates == null) return false;
+            HashSet<int> own;
+            var labels = global::MultiplayerPropertyManager.GetMapHouseLabels(location.MapTableData.MapId, out own);
+            bool changed = labels.Count != propertyMapLabels.Count || !own.SetEquals(propertyMapOwnBuildings);
+            if (!changed)
+            {
+                foreach (var pair in labels)
+                {
+                    string old;
+                    if (!propertyMapLabels.TryGetValue(pair.Key, out old) || old != pair.Value)
+                    { changed = true; break; }
+                }
+            }
+            if (!changed) return false;
+            CreateBuildingNameplates();
+            return true;
+        }
+
+        private void CreatePropertyMapMarker(GameObject marker, float x, float y, bool own)
+        {
+            // A small coloured marker at the exact building anchor, not a change to the
+            // underlying RMB texture, discovery state, or actual world geometry.
+            if (propertyMarkerMesh == null) propertyMarkerMesh = CreateMesh(4f * layoutMultiplier, 4f * layoutMultiplier);
+            if (propertyMarkerOwnMaterial == null || propertyMarkerPartyMaterial == null)
+            {
+                Shader shader = Shader.Find("Unlit/Color");
+                if (shader == null) return; // coloured UI nameplates still work
+                if (propertyMarkerOwnMaterial == null) propertyMarkerOwnMaterial = new Material(shader) { color = PropertyOwnColor };
+                if (propertyMarkerPartyMaterial == null) propertyMarkerPartyMaterial = new Material(shader) { color = PropertyPartyColor };
+            }
+            marker.transform.position = new Vector3(x - layoutWidth * 0.5f, 0.15f, y - layoutHeight * 0.5f);
+            marker.AddComponent<MeshFilter>().sharedMesh = propertyMarkerMesh;
+            var renderer = marker.AddComponent<MeshRenderer>();
+            renderer.sharedMaterial = own ? propertyMarkerOwnMaterial : propertyMarkerPartyMaterial;
+            renderer.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            renderer.receiveShadows = false;
+        }
+
+        private void DestroyPropertyMapResources()
+        {
+            if (propertyMarkerMesh != null) UnityEngine.Object.Destroy(propertyMarkerMesh);
+            if (propertyMarkerOwnMaterial != null) UnityEngine.Object.Destroy(propertyMarkerOwnMaterial);
+            if (propertyMarkerPartyMaterial != null) UnityEngine.Object.Destroy(propertyMarkerPartyMaterial);
+            propertyMarkerMesh = null;
+            propertyMarkerOwnMaterial = null;
+            propertyMarkerPartyMaterial = null;
+        }
+
         private void CreateBuildingNameplates()
         {
             DeleteBuildingNameplates();
+            propertyMapLabels = global::MultiplayerPropertyManager.GetMapHouseLabels(location.MapTableData.MapId, out propertyMapOwnBuildings);
 
             List<BuildingNameplate> buildingNameplatesList = new List<BuildingNameplate>();
 
@@ -806,6 +867,16 @@ namespace DaggerfallWorkshop.Game
                             }
                         }
 
+                        string propertyLabel;
+                        bool isProperty = propertyMapLabels.TryGetValue(buildingSummary.buildingKey, out propertyLabel);
+                        bool ownProperty = isProperty && propertyMapOwnBuildings.Contains(buildingSummary.buildingKey);
+                        if (isProperty)
+                        {
+                            // Also shown for undiscovered buildings. Do not write to discovery data.
+                            newBuildingNameplate.name = propertyLabel;
+                            newBuildingNameplate.customName = string.Empty;
+                        }
+
                         if (newBuildingNameplate.name != "")
                         {
                             newBuildingNameplate.uniqueIndex = uniqueIndex++;
@@ -817,11 +888,16 @@ namespace DaggerfallWorkshop.Game
                             newBuildingNameplate.textLabel.MaxCharacters = -1;
                             newBuildingNameplate.textLabel.Name = newBuildingNameplate.name;
                             newBuildingNameplate.textLabel.Tag = buildingSummary;
-                            newBuildingNameplate.textLabel.OnMouseDoubleClick += TextLabel_OnMouseDoubleClick;
+                            if (isProperty)
+                                newBuildingNameplate.textLabel.TextColor = ownProperty ? PropertyOwnColor : PropertyPartyColor;
+                            else
+                                newBuildingNameplate.textLabel.OnMouseDoubleClick += TextLabel_OnMouseDoubleClick;
                             newBuildingNameplate.scale = 1.0f;
 
                             SetLayerRecursively(newBuildingNameplate.gameObject, layerAutomap);
                             newBuildingNameplate.gameObject.transform.SetParent(gameObjectBuildingNameplates.transform);
+                            if (isProperty)
+                                CreatePropertyMapMarker(newBuildingNameplate.gameObject, xPosBuilding, yPosBuilding, ownProperty);
 
                             //float posX = newBuildingNameplate.anchorPoint.x - locationWidth * blockSizeWidth * 0.5f;
                             //float posY = newBuildingNameplate.anchorPoint.y - locationHeight * blockSizeHeight * 0.5f;
@@ -872,9 +948,13 @@ namespace DaggerfallWorkshop.Game
 
             if (gameObjectBuildingNameplates != null)
             {
+                gameObjectBuildingNameplates.SetActive(false);
                 UnityEngine.Object.Destroy(gameObjectBuildingNameplates);
                 gameObjectBuildingNameplates = null;
             }
+            DestroyPropertyMapResources();
+            propertyMapLabels.Clear();
+            propertyMapOwnBuildings.Clear();
         }
 
         private void TextLabel_OnMouseDoubleClick(BaseScreenComponent sender, Vector2 position)
@@ -2055,7 +2135,8 @@ namespace DaggerfallWorkshop.Game
                         return "ExteriorAutomap instance not found";
                     }
 
-                    exteriorAutomap.RevealUndiscoveredBuildings = true;
+                    Wenzil.Console.ConsoleCheatState.Set(exteriorAutomap, "RevealUndiscoveredBuildings",
+                        () => exteriorAutomap.RevealUndiscoveredBuildings, value => exteriorAutomap.RevealUndiscoveredBuildings = value, true);
                     return "undiscovered buildings have been revealed (temporary) on the exterior automap";
                 }
             }
@@ -2080,7 +2161,8 @@ namespace DaggerfallWorkshop.Game
                         return "ExteriorAutomap instance not found";
                     }
 
-                    exteriorAutomap.RevealUndiscoveredBuildings = false;
+                    Wenzil.Console.ConsoleCheatState.Set(exteriorAutomap, "RevealUndiscoveredBuildings",
+                        () => exteriorAutomap.RevealUndiscoveredBuildings, value => exteriorAutomap.RevealUndiscoveredBuildings = value, false);
 
                     return "undiscovered buildings have been hidden on the exterior automap again";
                 }

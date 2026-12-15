@@ -55,16 +55,18 @@ namespace Wenzil.Console
         {
             if (global::OptionsMultiplayer.ClientConsoleCommandsBlocked)
             {
-                // Block new commands and undo the reversible persistent cheats
-                // if they were enabled before connecting or before a host changed
-                // this permission. Do not override normal levitation unless noclip
-                // was actually enabled.
-                ResetClientConsoleCheats();
+                // Block commands during negotiation. Restore cheat state only once
+                // the policy for this connection explicitly denies console commands.
+                if (global::OptionsMultiplayer.ClientConsoleCheatResetRequired)
+                    ResetClientConsoleCheats();
+                else
+                    resetPlayer = null;
                 // If the host disables commands while the console is open,
                 // close via ToggleConsole so DFU restores the pause state.
                 if (ui != null && ui.isConsoleOpen) ui.ToggleConsole(true);
                 return;
             }
+            resetPlayer = null;
             if (DaggerfallWorkshop.Game.InputManager.Instance.GetKeyDown(toggleKey))
                 ui.ToggleConsole();
             else if (DaggerfallWorkshop.Game.InputManager.Instance.GetBackButtonDown() && closeOnEscape)
@@ -75,32 +77,43 @@ namespace Wenzil.Console
                 NavigateInputHistory(false);
         }
 
+        private static GameObject resetPlayer;
+
         private static void ResetClientConsoleCheats()
         {
+            // Never create a GameManager in the setup scene (there is no Player there).
+            if (!DaggerfallWorkshop.Game.GameManager.HasInstance) return;
+            if (!resetPlayer || !resetPlayer.activeInHierarchy)
+                resetPlayer = GameObject.FindGameObjectWithTag("Player");
+            if (!resetPlayer) return;
             var game = DaggerfallWorkshop.Game.GameManager.Instance;
-            if (game == null || game.PlayerEntity == null)
-                return;
+            var entity = game.PlayerEntity;
+            if (entity == null) return;
 
-            // tai disables local game AI, leaving it disabled even after the console
-            // can no longer be opened. Reset it as well when the host disallows commands.
-            if (game.DisableAI)
-                game.DisableAI = false;
+            // Restore only console-recorded values and speed modifier IDs.
+            ConsoleCheatState.RestoreAll();
+            var speed = resetPlayer.GetComponent<DaggerfallWorkshop.Game.PlayerSpeedChanger>();
+            if (speed) speed.RestoreConsoleSpeedMods();
 
-            // tgm / nt: local player flags toggled by DFU's console commands.
-            if (game.PlayerEntity.GodMode)
-                game.PlayerEntity.GodMode = false;
-            if (game.PlayerEntity.NoTargetMode)
-                game.PlayerEntity.NoTargetMode = false;
+            // These original cheat flags are continuously checked, including after loads.
+            if (game.DisableAI) game.DisableAI = false;
+            if (entity.GodMode) entity.GodMode = false;
+            if (entity.NoTargetMode) entity.NoTargetMode = false;
 
-            // tcl changes three things: the NoClipMode flag, levitation and
-            // the player collision layer. Reverse all three as one operation.
-            if (game.PlayerEntity.NoClipMode && game.PlayerMotor != null &&
-                game.PlayerController != null)
+            bool wasNoClip = entity.NoClipMode;
+            if (wasNoClip)
             {
-                var levitate = game.PlayerMotor.GetComponent<DaggerfallWorkshop.Game.LevitateMotor>();
-                game.PlayerEntity.NoClipMode = false;
-                if (levitate != null) levitate.IsLevitating = false;
-                game.PlayerController.gameObject.layer = LayerMask.NameToLayer("Player");
+                entity.NoClipMode = false;
+                var controller = resetPlayer.GetComponent<CharacterController>();
+                if (controller) controller.gameObject.layer = LayerMask.NameToLayer("Player");
+            }
+
+            var levitate = resetPlayer.GetComponent<DaggerfallWorkshop.Game.LevitateMotor>();
+            if (levitate && (wasNoClip || levitate.HasConsoleLevitation))
+            {
+                var effects = resetPlayer.GetComponent<DaggerfallWorkshop.Game.MagicAndEffects.EntityEffectManager>();
+                bool hasSpell = effects && effects.FindIncumbentEffect<DaggerfallWorkshop.Game.MagicAndEffects.MagicEffects.Levitate>() != null;
+                levitate.RestoreConsoleLevitation(wasNoClip, hasSpell);
             }
         }
 

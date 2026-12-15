@@ -75,7 +75,7 @@ namespace DaggerfallWorkshop.Game
         public bool IsOnShip()
         {
             StreamingWorld world = GameManager.Instance.StreamingWorld;
-            DFPosition shipCoords = DaggerfallBankManager.GetShipCoords();
+            DFPosition shipCoords = global::MultiplayerPropertyManager.TravelShipCoords();
             return boardShipPosition != null && shipCoords != null && world.MapPixelX == shipCoords.X && world.MapPixelY == shipCoords.Y;
         }
 
@@ -128,7 +128,8 @@ namespace DaggerfallWorkshop.Game
         /// </summary>
         private bool HasShip()
         {
-            return DaggerfallBankManager.OwnsShip;
+            return DaggerfallBankManager.OwnsShip || global::MultiplayerPropertyManager.HasAccessibleShip() ||
+                   global::MultiplayerPropertyManager.IsGuestShip;
         }
 
         #endregion
@@ -323,6 +324,16 @@ namespace DaggerfallWorkshop.Game
 
         private void UpdateMode(TransportModes transportMode)
         {
+            if (transportMode == TransportModes.Ship)
+            {
+                if (global::MultiplayerPropertyManager.IsConnected && GameManager.Instance.PlayerEnterExit.IsPlayerInside)
+                {
+                    DaggerfallUI.AddHUDText("Leave the interior before changing ships.");
+                    return;
+                }
+                if (global::MultiplayerPropertyManager.TrySelectShip(() => UpdateMode(TransportModes.Ship))) return;
+                if (global::MultiplayerPropertyManager.TravelShipCoords() == null) return;
+            }
             // Update the transport mode and stop any riding sounds playing.
             mode = transportMode;
             if (ridingAudioSource.isPlaying)
@@ -358,7 +369,7 @@ namespace DaggerfallWorkshop.Game
                 SerializablePlayer serializablePlayer = GetComponent<SerializablePlayer>();
                 DaggerfallUI.Instance.FadeBehaviour.SmashHUDToBlack();
                 StreamingWorld world = GameManager.Instance.StreamingWorld;
-                DFPosition shipCoords = DaggerfallBankManager.GetShipCoords();
+                DFPosition shipCoords = global::MultiplayerPropertyManager.TravelShipCoords();
 
                 // Is there recorded position before boarding and is player on the ship?
                 if (IsOnShip())
@@ -373,11 +384,12 @@ namespace DaggerfallWorkshop.Game
                             DaggerfallUI.Instance.DaggerfallHUD.PopupText.AddText("Terrain sampler changed. Repositioning player.");
                     }
                     // Restore player position from before boarding ship, caching ship scene first.
-                    SaveLoadManager.CacheScene(world.SceneName);    // TODO: Should this should move into teleport to support other teleports? Issue only if inside. (e.g. recall)
+                    if (!global::MultiplayerPropertyManager.IsGuestShip) SaveLoadManager.CacheScene(world.SceneName);    // TODO: Should this should move into teleport to support other teleports? Issue only if inside. (e.g. recall)
                     DFPosition mapPixel = MapsFile.WorldCoordToMapPixel(boardShipPosition.worldPosX, boardShipPosition.worldPosZ);
                     world.TeleportToCoordinates(mapPixel.X, mapPixel.Y, reposition);
                     serializablePlayer.RestorePosition(boardShipPosition);
                     boardShipPosition = null;
+                    global::MultiplayerPropertyManager.ShipReturned();
                     // Restore cached scene (ship is special case, cache will not be cleared)
                     SaveLoadManager.RestoreCachedScene(world.SceneName);
                 }
@@ -388,7 +400,8 @@ namespace DaggerfallWorkshop.Game
                     SaveLoadManager.CacheScene(world.SceneName);
                     // Teleport to the players ship, restoring cached scene.
                     world.TeleportToCoordinates(shipCoords.X, shipCoords.Y, StreamingWorld.RepositionMethods.RandomStartMarker);
-                    SaveLoadManager.RestoreCachedScene(world.SceneName);
+                    if (!global::MultiplayerPropertyManager.IsGuestShip)
+                        SaveLoadManager.RestoreCachedScene(world.SceneName);
                 }
                 DaggerfallUI.Instance.FadeBehaviour.FadeHUDFromBlack();
                 mode = TransportModes.Foot;

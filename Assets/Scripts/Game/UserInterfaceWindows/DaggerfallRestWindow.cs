@@ -405,7 +405,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
                 return false;
 
             // Check if enemies nearby
-            if (GameManager.Instance.AreEnemiesNearby(true))
+            if (GameManager.Instance.AreEnemiesNearbyWithDiagnostics("Rest interrupted", true))
             {
                 enemyBrokeRest = true;
                 return true;

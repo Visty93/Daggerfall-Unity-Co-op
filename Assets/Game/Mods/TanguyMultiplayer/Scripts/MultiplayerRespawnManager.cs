@@ -276,6 +276,8 @@ namespace DaggerfallWorkshop.Game
             // infections expose Diseases.None and are preserved by the selective manager API.
             // Teammate revive intentionally does not call this: a revive is not a free cure.
             ClearTemporaryLethalEffectsForFullRespawn(reason);
+            playerEntity.CrimeCommitted = PlayerEntity.Crimes.None;
+            playerEntity.ResolveMultiplayerGuardEncounter();
 
             int restoreHealth = GetRespawnHealth();
             int restoreFatigue = GetRecoveryFatigue(OptionsMultiplayer.respawnFatiguePercent);

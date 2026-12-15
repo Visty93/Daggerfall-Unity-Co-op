@@ -169,6 +169,9 @@ namespace DaggerfallWorkshop.Game
                     if (identity != null && identity.netId != 0)
                     {
                         var setup = GetComponent<SetupDemoEnemy>();
+                        if (setup != null && setup.ShouldLogGuardState)
+                            setup.LogGuardState("motor-write", $"old={previous} new={value}" +
+                                (!value && setup.SyncedMotorIsHostile ? "\n" + System.Environment.StackTrace : ""));
                         Debug.Log($"[HostilityTrace] netId={identity.netId} enemy='{name}' old={previous} new={value} server={isServer} authority={hasAuthority} synced={(setup != null ? setup.SyncedMotorIsHostile.ToString() : "none")} frame={Time.frameCount}\n{System.Environment.StackTrace}");
                     }
                 }
@@ -176,6 +179,26 @@ namespace DaggerfallWorkshop.Game
         }
         public float KnockbackSpeed { get; set; }   // While non-zero, this enemy will be knocked back at this speed
         public Vector3 KnockbackDirection { get; set; } // Direction to travel while being knocked back
+        public bool IsGuardBusyForRetirement
+        {
+            get
+            {
+                // KnockbackMovement only consumes positive speed; its last decrement
+                // can leave a negative remainder. Observer motor flags/animation
+                // can also be stale after an ownership transfer.
+                if (!ShouldSimulateCombat()) return false;
+                if (senses == null) senses = GetComponent<EnemySenses>();
+                if (senses != null && senses.IsGuardInfightingForRetirement()) return true;
+                if (IsHostile || Bashing || Falls || KnockbackSpeed > 0.01f)
+                    return true;
+                // The active simulator must have a valid mobile unit.
+                if (mobile == null) mobile = GetComponentInChildren<MobileUnit>(true);
+                if (mobile == null || !mobile.IsSetup) return true;
+                var state = mobile.EnemyState;
+                return state == MobileStates.PrimaryAttack || state == MobileStates.RangedAttack1 ||
+                    state == MobileStates.RangedAttack2 || state == MobileStates.Spell || state == MobileStates.Hurt;
+            }
+        }
         public bool Bashing { get; private set; }   // Is this enemy bashing a door
         public int GiveUpTimer { get; set; }        // Timer for enemy giving up pursuit of target
         public bool ObstacleDetected { get; private set; }
@@ -522,12 +545,18 @@ namespace DaggerfallWorkshop.Game
         {
             base.OnStartAuthority();
             SuppressClientGravityFor(CLIENT_GRAVITY_AUTHORITY_GRACE);
+            var guardSetup = GetComponent<SetupDemoEnemy>();
+            if (guardSetup != null && guardSetup.ShouldLogGuardState)
+                guardSetup.LogGuardState("authority-start");
         }
 
         public override void OnStopAuthority()
         {
             base.OnStopAuthority();
             SuppressClientGravityFor(CLIENT_GRAVITY_AUTHORITY_GRACE);
+            var guardSetup = GetComponent<SetupDemoEnemy>();
+            if (guardSetup != null && guardSetup.ShouldLogGuardState)
+                guardSetup.LogGuardState("authority-stop");
         }
 
         #region Unity Methods
@@ -861,7 +890,15 @@ public IEnumerator EnsureEnemyEntityIsSet()
             // Optional spawner allegiance must follow actual MP player attacks too.
             // Ordinary enemies (SpawnTeamOverride == -1) keep the existing path.
             var spawnSetup = GetComponent<SetupDemoEnemy>();
-            if (spawnSetup != null) spawnSetup.HandleSpawnAllyProvocation(attacker);
+            if (spawnSetup != null)
+            {
+                if (spawnSetup.IsManagedCityGuard && GuardHostility.ResolvePlayer(attacker) != null)
+                {
+                    spawnSetup.ReportGuardProvocation(attacker);
+                    return; // Normal MP player selection chooses an eligible player proxy.
+                }
+                spawnSetup.HandleSpawnAllyProvocation(attacker);
+            }
             if (!senses)
                 senses = GetComponent<EnemySenses>();
             if (!entityBehaviour)

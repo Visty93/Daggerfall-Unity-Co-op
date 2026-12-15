@@ -175,6 +175,36 @@ public class PositionMultiplayer : NetworkBehaviour
         }
     }
 
+    readonly Dictionary<Collider,bool> propertySuppressedColliders = new Dictionary<Collider,bool>();
+    bool propertyWasHidden;
+    float nextPropertyColliderScan;
+    void UpdatePropertyVisibility()
+    {
+        bool hidden = !global::MultiplayerPropertyManager.MatchesRemote(netId);
+        if (hidden)
+        {
+            if (visual != null && visual.activeSelf) visual.SetActive(false);
+            if (!propertyWasHidden || Time.realtimeSinceStartup >= nextPropertyColliderScan)
+            {
+            nextPropertyColliderScan = Time.realtimeSinceStartup + 0.5f;
+            foreach (var c in GetComponentsInChildren<Collider>(true))
+            {
+                if (c == null) continue;
+                if (!propertySuppressedColliders.ContainsKey(c)) propertySuppressedColliders[c] = c.enabled;
+                c.enabled = false;
+            }
+            }
+            propertyWasHidden = true;
+        }
+        else if (propertyWasHidden)
+        {
+            foreach (var p in propertySuppressedColliders) if (p.Key != null) p.Key.enabled = p.Value;
+            propertySuppressedColliders.Clear();
+            if (visual != null) visual.SetActive(IsRemoteWithinDfVisibilityDistance());
+            propertyWasHidden = false;
+        }
+    }
+
     void LateUpdate()
     {
         // Remote player seam fix: keep NetworkTransform as the source of movement,
@@ -186,7 +216,10 @@ public class PositionMultiplayer : NetworkBehaviour
         // smoothing. We only add/subtract exact whole terrain-frame offsets from
         // the already-smoothed NetworkTransform position.
         if (!isLocalPlayer)
-            WrapRemotePlayerIntoLocalTerrainFrame();
+        {
+            UpdatePropertyVisibility();
+            if (!propertyWasHidden) WrapRemotePlayerIntoLocalTerrainFrame();
+        }
     }
 
     private void WrapRemotePlayerIntoLocalTerrainFrame()
@@ -267,6 +300,7 @@ public class PositionMultiplayer : NetworkBehaviour
 
     private bool IsRemoteWithinDfVisibilityDistance(float margin = 0f)
     {
+        if (!isLocalPlayer && !global::MultiplayerPropertyManager.MatchesRemote(netId)) return false;
         // Saved-dungeon conversion can bind the live network dungeon before raw
         // PlayerGPS has settled to its exact entrance coordinate. Compare against
         // the same dungeon-aware local anchor used by coordinate publication, or
@@ -981,7 +1015,7 @@ public class PositionMultiplayer : NetworkBehaviour
     /// </summary>
     public bool IsInSameAutomapSpaceAsLocalPlayer()
     {
-        if (isLocalPlayer || !PartyLocationShared)
+        if (isLocalPlayer || !PartyLocationShared || !global::MultiplayerPropertyManager.MatchesRemote(netId))
             return false;
 
         if (GameManager.Instance == null)

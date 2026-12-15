@@ -441,6 +441,8 @@ namespace DaggerfallWorkshop.Game
          if (IsSpawnedNetworkEnemy() && (mobile == null || mobile.FreezeAnims || mobile.IsPlayingOneShot()))
              return false;
 
+         if (GuardHostility.BlocksPlayer(GetComponent<SetupDemoEnemy>(), GuardHostility.ResolvePlayer(senses.Target)))
+             return false;
          if (!senses.TargetInSight || !senses.TargetIsWithinYawAngle(22.5f, senses.LastKnownTargetPos))
              return false;
 
@@ -749,6 +751,7 @@ private void ServerResolveOwnerHit(DaggerfallEntityBehaviour victim, bool ranged
     PlayerMultiplayer victimPlayer = victim.GetComponent<PlayerMultiplayer>();
     if (victimPlayer != null)
     {
+        if (GuardHostility.BlocksPlayer(GetComponent<SetupDemoEnemy>(), victimPlayer)) return;
         if (victimPlayer.LifeState != PlayerMultiplayer.MultiplayerLifeState.Alive ||
             victimPlayer.IsDownedForRevive)
             return;
@@ -832,7 +835,9 @@ private void CmdApplyEnemyInfightingDamage(uint targetNetId, Vector3 direction)
     }
 
     DaggerfallEntityBehaviour explicitTarget = targetIdentity.GetComponent<DaggerfallEntityBehaviour>();
-    if (explicitTarget == null || explicitTarget == entityBehaviour || !(explicitTarget.Entity is EnemyEntity targetEnemyEntity))
+    if (explicitTarget == null || explicitTarget == entityBehaviour ||
+        GuardHostility.BlocksPlayer(GetComponent<SetupDemoEnemy>(), GuardHostility.ResolvePlayer(explicitTarget)) ||
+        !(explicitTarget.Entity is EnemyEntity targetEnemyEntity))
     {
         Debug.LogWarning($"[EnemyAttack][CmdApplyEnemyInfightingDamage] Invalid enemy target netId={targetNetId}.");
         return;
@@ -881,7 +886,9 @@ private void CmdApplyEnemyBowInfightingDamage(uint targetNetId, Vector3 directio
     }
 
     DaggerfallEntityBehaviour explicitTarget = targetIdentity.GetComponent<DaggerfallEntityBehaviour>();
-    if (explicitTarget == null || explicitTarget == entityBehaviour || !(explicitTarget.Entity is EnemyEntity))
+    if (explicitTarget == null || explicitTarget == entityBehaviour ||
+        GuardHostility.BlocksPlayer(GetComponent<SetupDemoEnemy>(), GuardHostility.ResolvePlayer(explicitTarget)) ||
+        !(explicitTarget.Entity is EnemyEntity))
     {
         Debug.LogWarning($"[EnemyAttack][CmdApplyEnemyBowInfightingDamage] Invalid enemy target netId={targetNetId}.");
         return;
@@ -1014,6 +1021,22 @@ void RpcApplyEnemyHitEffects(uint targetNetId, Items.DaggerfallUnityItem weapon,
             EnemyEntity entity = entityBehaviour.Entity as EnemyEntity;
             PlayerEntity playerEntity = GameManager.Instance.PlayerEntity;
 
+            var guard = GetComponent<SetupDemoEnemy>();
+            if (guard != null && guard.IsManagedCityGuard)
+            {
+                // Recheck on the actual victim as well as the server. An already
+                // accepted hit can arrive after a court release or full respawn.
+                var local = PlayerMultiplayer.GetLocalPlayer();
+                if (local == null || !guard.IsGuardHostileTo(local.netId) ||
+                    playerEntity.CurrentHealth <= 0 || playerEntity.Arrested || playerEntity.InPrison ||
+                    GuardHostility.IsLocalFullRespawnInProgress() ||
+                    (GameManager.Instance.PlayerDeath != null && GameManager.Instance.PlayerDeath.DeathInProgress))
+                {
+                    Debug.Log($"[GUARDS][HitBlocked] guard={netId} victim={local?.netId} crime={playerEntity.CrimeCommitted}");
+                    return 0;
+                }
+            }
+
             // Calculate damage
             damage = FormulaHelper.CalculateAttackDamage(entity, playerEntity, false, 0, weapon);
 
@@ -1039,6 +1062,8 @@ void RpcApplyEnemyHitEffects(uint targetNetId, Items.DaggerfallUnityItem weapon,
                     // If hit by a guard, lower reputation and show the surrender dialogue
                     if (!playerEntity.HaveShownSurrenderToGuardsDialogue && playerEntity.CrimeCommitted != PlayerEntity.Crimes.None)
                     {
+                        if (NetworkClient.active || NetworkServer.active)
+                            Debug.Log($"[GUARDS][Surrender] guard={netId} managed={(guard != null && guard.IsManagedCityGuard)} victim={PlayerMultiplayer.GetLocalPlayer()?.netId} crime={playerEntity.CrimeCommitted}");
                         playerEntity.LowerRepForCrime();
 
                         DaggerfallMessageBox messageBox = new DaggerfallMessageBox(DaggerfallUI.UIManager);
@@ -1049,11 +1074,16 @@ void RpcApplyEnemyHitEffects(uint targetNetId, Items.DaggerfallUnityItem weapon,
                         messageBox.OnButtonClick += SurrenderToGuardsDialogue_OnButtonClick;
                         messageBox.Show();
 
+                        // Report the actual surrender window, not all paused menus.
+                        if (guard != null && guard.IsManagedCityGuard && NetworkClient.active)
+                            PlayerMultiplayer.GetLocalPlayer()?.TrackGuardSurrenderDialogue(messageBox);
+
                         playerEntity.HaveShownSurrenderToGuardsDialogue = true;
                     }
                     // Surrender dialogue has been shown and player refused to surrender
                     // Guard damages player if player can survive hit, or if hit is fatal but guard rejects player's forced surrender
-                    else if (playerEntity.CurrentHealth > damage || !playerEntity.SurrenderToCityGuards(false))
+                    else if ((guard != null && guard.IsManagedCityGuard && playerEntity.CrimeCommitted == PlayerEntity.Crimes.None) ||
+                        playerEntity.CurrentHealth > damage || !playerEntity.SurrenderToCityGuards(false))
                         SendDamageToPlayer();
                 }
                 else
@@ -1256,6 +1286,17 @@ void RpcApplyEnemyHitEffects(uint targetNetId, Items.DaggerfallUnityItem weapon,
         private void SurrenderToGuardsDialogue_OnButtonClick(DaggerfallMessageBox sender, DaggerfallMessageBox.MessageBoxButtons messageBoxButton)
         {
             sender.CloseWindow();
+            var guard = GetComponent<SetupDemoEnemy>();
+            if (guard != null && guard.IsManagedCityGuard)
+            {
+                var local = PlayerMultiplayer.GetLocalPlayer();
+                var player = GameManager.Instance.PlayerEntity;
+                if (local == null || !guard.IsGuardHostileTo(local.netId) ||
+                    player.CurrentHealth <= 0 || player.CrimeCommitted == PlayerEntity.Crimes.None ||
+                    player.Arrested || player.InPrison || GuardHostility.IsLocalFullRespawnInProgress() ||
+                    (GameManager.Instance.PlayerDeath != null && GameManager.Instance.PlayerDeath.DeathInProgress))
+                    return;
+            }
             if (messageBoxButton == DaggerfallMessageBox.MessageBoxButtons.Yes)
                 GameManager.Instance.PlayerEntity.SurrenderToCityGuards(true);
             else

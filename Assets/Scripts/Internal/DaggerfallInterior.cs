@@ -642,7 +642,8 @@ if (door.recordIndex >= blockData.RmbBlock.SubRecords.Length)
                     // Bookshelves, add DaggerfallBookshelf component
                     go.AddComponent<DaggerfallBookshelf>();
                 }
-                else if (DaggerfallBankManager.IsHouseOwned(buildingData.buildingKey))
+                else if (DaggerfallBankManager.IsHouseOwned(buildingData.buildingKey) ||
+                         global::MultiplayerPropertyManager.IsOwnedLayout(buildingData.buildingKey))
                 {   // Player owned house, everything is a house container
                     MakeHouseContainer(obj, go, loadID);
                 }
@@ -1041,7 +1042,8 @@ if (door.recordIndex >= blockData.RmbBlock.SubRecords.Length)
                     go.SetActive(false);
                 }
                 // Disable people if player owns this house
-                else if (DaggerfallBankManager.IsHouseOwned(buildingData.buildingKey))
+                else if (DaggerfallBankManager.IsHouseOwned(buildingData.buildingKey) ||
+                         global::MultiplayerPropertyManager.IsOwnedLayout(buildingData.buildingKey))
                 {
                     go.SetActive(false);
                 }

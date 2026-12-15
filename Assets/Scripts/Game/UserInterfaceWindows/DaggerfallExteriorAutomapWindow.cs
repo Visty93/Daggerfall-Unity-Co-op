@@ -161,6 +161,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         ToolTip nameplateToolTip = null; // used for tooltip when hovering over building nameplates
 
+        float nextPropertyMapRefresh;
         bool isSetup = false;        
 
         public Panel PanelRenderAutomap
@@ -495,6 +496,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
                 UpdateButtonToolTipsText();
             }
 
+            nextPropertyMapRefresh = Time.realtimeSinceStartup + 0.5f;
             exteriorAutomap.UpdateAutomapStateOnWindowPush(); // signal ExteriorAutomap script that exterior automap window was closed and that it should update its state (updates player marker arrow)
 
             // get automap camera
@@ -579,6 +581,15 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
         {
             base.Update();
             ResizeGUIelementsOnDemand();
+
+            // Ownership may change with the map open. Avoid rebuilding while a modal
+            // rename window is using a label, and redraw only on an actual change.
+            if (DaggerfallUI.UIManager.TopWindow == this && Time.realtimeSinceStartup >= nextPropertyMapRefresh)
+            {
+                nextPropertyMapRefresh = Time.realtimeSinceStartup + 0.5f;
+                if (exteriorAutomap != null && exteriorAutomap.RefreshPropertyMapLabels())
+                    UpdateAutomapView();
+            }
 
             HotkeySequence.KeyModifiers keyModifiers = HotkeySequence.GetKeyboardKeyModifiers();
 

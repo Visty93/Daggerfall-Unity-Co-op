@@ -1,4 +1,4 @@
-﻿// Project:         Daggerfall Unity
+// Project:         Daggerfall Unity
 // Copyright:       Copyright (C) 2009-2023 Daggerfall Workshop
 // Web Site:        http://www.dfworkshop.net
 // License:         MIT License (http://www.opensource.org/licenses/mit-license.php)
@@ -88,13 +88,13 @@ namespace DaggerfallWorkshop.Game
         public DaggerfallEntityBehaviour Target
         {
             get { return target; }
-            set { if (!IsQuestInfightingTargetBlocked(value)) target = value; }
+            set { if (!IsQuestInfightingTargetBlocked(value) && !IsGuardPlayerBlocked(value)) target = value; }
         }
 
         public DaggerfallEntityBehaviour SecondaryTarget
         {
             get { return secondaryTarget; }
-            set { if (!IsQuestInfightingTargetBlocked(value)) secondaryTarget = value; }
+            set { if (!IsQuestInfightingTargetBlocked(value) && !IsGuardPlayerBlocked(value)) secondaryTarget = value; }
         }
 
         public bool TargetInSight
@@ -354,10 +354,95 @@ private PlayerMultiplayer targetPlayer; // Cached reference
             return behaviour.GetComponentInParent<PlayerMultiplayer>();
         }
 
-        private static bool IsUntargetableMultiplayerPlayer(PlayerMultiplayer playerMultiplayer)
+        private SetupDemoEnemy cachedGuardSetup;
+
+        private bool IsGuardPlayerBlocked(DaggerfallEntityBehaviour candidate)
+        {
+            if (candidate == null || !IsMultiplayerActive()) return false;
+            if (cachedGuardSetup == null) cachedGuardSetup = GetComponent<SetupDemoEnemy>();
+            if (cachedGuardSetup == null || !cachedGuardSetup.IsManagedCityGuard) return false;
+            return GuardHostility.BlocksPlayer(cachedGuardSetup, GuardHostility.ResolvePlayer(candidate));
+        }
+
+        // The player proxy and an actual enemy-vs-enemy target are independent.
+        private bool IsManagedNetworkGuard()
+        {
+            if (!IsMultiplayerActive()) return false;
+            if (cachedGuardSetup == null) cachedGuardSetup = GetComponent<SetupDemoEnemy>();
+            return cachedGuardSetup != null && cachedGuardSetup.IsManagedCityGuard;
+        }
+
+        private bool HasLiveGuardEnemyTarget()
+        {
+            return target != null && target != entityBehaviour && target.Entity != null &&
+                target.Entity.CurrentHealth > 0 && target.gameObject.activeInHierarchy &&
+                (target.EntityType == EntityTypes.EnemyMonster || target.EntityType == EntityTypes.EnemyClass) &&
+                !IsCurrentPlayerTarget(target) && !IsUnderPlayerMultiplayer(target) &&
+                !IsSinglePlayerAdvanced(target) && !IsQuestInfightingTargetBlocked(target);
+        }
+
+        private bool IsLocallyFightingAsGuard()
+        {
+            return HasLiveGuardEnemyTarget() && (detectedTarget || targetInSight ||
+                (motor != null && motor.GiveUpTimer > 0 && lastKnownTargetPos != ResetPlayerPos));
+        }
+
+        // The server does not run full sensing for remotely owned enemies. Send
+        // only a state transition (and the first state after authority gain).
+        private bool reportedGuardFight;
+        private bool lastReportedGuardFight;
+        private NetworkConnectionToClient guardFightReporter;
+        private bool serverReportedGuardFight;
+
+        private void PublishGuardFightState()
+        {
+            if (!NetworkClient.active || NetworkServer.active || !hasAuthority ||
+                !IsManagedNetworkGuard() || netId == 0) return;
+            bool fighting = IsLocallyFightingAsGuard();
+            if (reportedGuardFight && lastReportedGuardFight == fighting) return;
+            reportedGuardFight = true;
+            lastReportedGuardFight = fighting;
+            CmdReportGuardFight(fighting);
+        }
+
+        [Command(requiresAuthority = true)]
+        private void CmdReportGuardFight(bool fighting, NetworkConnectionToClient sender = null)
+        {
+            if (!isServer || sender == null || netIdentity.connectionToClient != sender ||
+                !IsManagedNetworkGuard()) return;
+            guardFightReporter = sender;
+            serverReportedGuardFight = fighting;
+        }
+
+        // Retirement must not consult stale observer-only AI. Until a new remote
+        // owner reports, conservatively wait rather than remove a fighting guard.
+        public bool IsGuardInfightingForRetirement()
+        {
+            if (!IsManagedNetworkGuard()) return false;
+            if (cachedAuthorityState == null) cachedAuthorityState = GetComponent<DynamicEnemyAuthority>();
+            if (cachedAuthorityState != null && cachedAuthorityState.IsAuthorityDeactivatedForRetention)
+                return false;
+            if (motor == null) motor = GetComponent<EnemyMotor>();
+            if (motor != null && motor.ShouldSimulateCombat()) return IsLocallyFightingAsGuard();
+            if (NetworkServer.active && netIdentity != null && netIdentity.connectionToClient != null)
+                return guardFightReporter != netIdentity.connectionToClient || serverReportedGuardFight;
+            return false;
+        }
+
+        // Called immediately on the synchronized guard target-list change, including
+        // dormant copies. Clear only invalid player tracking, not unrelated AI state.
+        public void RefreshGuardTargets()
+        {
+            ClearUntargetableMultiplayerPlayerTargets("city-watch-targets");
+        }
+
+        private bool IsUntargetableMultiplayerPlayer(PlayerMultiplayer playerMultiplayer)
         {
             if (playerMultiplayer == null)
                 return false;
+
+            if (cachedGuardSetup == null) cachedGuardSetup = GetComponent<SetupDemoEnemy>();
+            if (GuardHostility.BlocksPlayer(cachedGuardSetup, playerMultiplayer)) return true;
 
             // Downed players should be revivable but invisible to enemy AI targeting.
             // Respawning is also untargetable because the owner is already leaving the death state.
@@ -651,7 +736,7 @@ private static void UpdatePlayerCache(bool force = false)
     lastGlobalCacheUpdate = Time.time;
 }
 
-private static DaggerfallEntityBehaviour FindCachedPlayerEntityByNetId(uint netId)
+private DaggerfallEntityBehaviour FindCachedPlayerEntityByNetId(uint netId)
 {
     UpdatePlayerCache();
 
@@ -762,6 +847,8 @@ private static DaggerfallEntityBehaviour FindCachedPlayerEntityByNetId(uint netI
 
             if (IsUntargetableMultiplayerPlayer(candidate))
                 return false;
+            if (cachedGuardSetup != null && cachedGuardSetup.IsManagedCityGuard &&
+                !GuardHostility.SharesGuardLocation(cachedGuardSetup, candidate)) return false;
 
             EnemyWorldPosition ewp = worldPosition != null ? worldPosition : GetComponent<EnemyWorldPosition>();
             float dy = candidate.transform.position.y - transform.position.y;
@@ -940,6 +1027,7 @@ public void SetTarget(DaggerfallEntityBehaviour newTarget)
     public override void OnStartAuthority()
     {
         base.OnStartAuthority();
+        reportedGuardFight = false;
         hasReportedOwnerPlayerTarget = false;
         nextServerRetargetTime = 0f;
     }
@@ -947,6 +1035,7 @@ public void SetTarget(DaggerfallEntityBehaviour newTarget)
     public override void OnStopAuthority()
     {
         base.OnStopAuthority();
+        reportedGuardFight = false;
         hasReportedOwnerPlayerTarget = false;
     }
 
@@ -1141,6 +1230,9 @@ public void SetTarget(DaggerfallEntityBehaviour newTarget)
             ClearPlayerAdvancedTargetInMultiplayer("AfterServerRetarget");
             ClearUntargetableMultiplayerPlayerTargets("AfterServerRetarget");
 
+            bool managedGuard = IsManagedNetworkGuard();
+            if (managedGuard) PublishGuardFightState();
+
             targetPosPredictTimer += Time.deltaTime;
             if (targetPosPredictTimer >= predictionInterval)
             {
@@ -1269,25 +1361,37 @@ public void SetTarget(DaggerfallEntityBehaviour newTarget)
                 }
             }
 
-            if (player != null)
+            // A passive managed guard can still sense and fight non-player
+            // enemies even when its filtered player proxy is null.
+            if (player != null || managedGuard)
             {
-                if (IsUntargetableMultiplayerBehaviour(player))
+                Vector3 toPlayer = Vector3.zero;
+                if (player != null)
                 {
-                    ClearUntargetableMultiplayerPlayerTargets("BeforePlayerProcessing");
-                    return;
+                    if (IsUntargetableMultiplayerBehaviour(player))
+                    {
+                        ClearUntargetableMultiplayerPlayerTargets("BeforePlayerProcessing");
+                        return;
+                    }
+
+                    // Get distance to player
+                    toPlayer = player.transform.position - transform.position;
+                    distanceToPlayer = toPlayer.magnitude;
+
+                    // If out of classic spawn range, still check for direct LOS to player so that enemies who see player will
+                    // try to attack.
+                    if (!wouldBeSpawnedInClassic)
+                    {
+                        distanceToTarget = distanceToPlayer;
+                        directionToTarget = toPlayer.normalized;
+                        playerInSight = CanSeeTargetHandler(player);
+                    }
+
                 }
-
-                // Get distance to player
-                Vector3 toPlayer = player.transform.position - transform.position;
-                distanceToPlayer = toPlayer.magnitude;
-
-                // If out of classic spawn range, still check for direct LOS to player so that enemies who see player will
-                // try to attack.
-                if (!wouldBeSpawnedInClassic)
+                else
                 {
-                    distanceToTarget = distanceToPlayer;
-                    directionToTarget = toPlayer.normalized;
-                    playerInSight = CanSeeTargetHandler(player);
+                    distanceToPlayer = 0f;
+                    playerInSight = false;
                 }
 
                 if (classicTargetUpdateTimer > 5)
@@ -1295,7 +1399,9 @@ public void SetTarget(DaggerfallEntityBehaviour newTarget)
                     classicTargetUpdateTimer = 0f;
 
                     // Is enemy in area around player or can see player?
-                    if (wouldBeSpawnedInClassic || playerInSight)
+                    if (wouldBeSpawnedInClassic || playerInSight ||
+                        (managedGuard && player == null && DaggerfallUnity.Settings.EnemyInfighting &&
+                         !enemyEntity.SuppressInfighting))
                     {
                         GetTargets();
 
@@ -1311,6 +1417,9 @@ public void SetTarget(DaggerfallEntityBehaviour newTarget)
                         targetSenses.Target = entityBehaviour;
                     }
                 }
+
+                if (managedGuard && player == null && target != null && !HasLiveGuardEnemyTarget())
+                    ClearTargetTracking("guard-invalid-enemy-target");
 
                 if (target == null)
                 {
@@ -1406,7 +1515,16 @@ public void SetTarget(DaggerfallEntityBehaviour newTarget)
                     }
                 }
 
-                if (!(NetworkServer.active && !NetworkClient.active) &&
+                // Only managed guards need a per-player language check. The current
+                // simulator may not own the victim's actual PlayerEntity/skills.
+                if (detectedTarget && IsCurrentPlayerTarget(target) &&
+                    cachedGuardSetup != null && cachedGuardSetup.IsManagedCityGuard)
+                {
+                    hasEncounteredPlayer = true;
+                    if (!questBehaviour && entityBehaviour && motor && motor.IsHostile)
+                        cachedGuardSetup.RequestGuardPacification(GetPlayerMultiplayerFromBehaviour(target));
+                }
+                else if (!(NetworkServer.active && !NetworkClient.active) &&
                     detectedTarget && !hasEncounteredPlayer && IsCurrentPlayerTarget(target))
                 {
                     hasEncounteredPlayer = true;
@@ -1708,6 +1826,10 @@ public void SetTarget(DaggerfallEntityBehaviour newTarget)
             foreach (DaggerfallEntityBehaviour targetBehaviour in GetActiveTargetEntityBehaviours())
             {
                 if (targetBehaviour == null)
+                    continue;
+
+                if (cachedGuardSetup != null && cachedGuardSetup.IsManagedCityGuard &&
+                    (targetBehaviour.Entity == null || targetBehaviour.Entity.CurrentHealth <= 0))
                     continue;
 
                 if (IsUntargetableMultiplayerBehaviour(targetBehaviour))

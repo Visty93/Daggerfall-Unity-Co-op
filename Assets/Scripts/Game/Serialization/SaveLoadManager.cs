@@ -376,6 +376,16 @@ namespace DaggerfallWorkshop.Game.Serialization
 
         public void Save(string characterName, string saveName, bool instantReload = false)
         {
+            if (global::MultiplayerPropertyManager.IsGuest)
+            {
+                DaggerfallUI.AddHUDText("Leave the visited property before saving.");
+                return;
+            }
+            if (!global::MultiplayerPropertyStorage.FlushOwnerSnapshots())
+            {
+                DaggerfallUI.AddHUDText("Property storage is still synchronizing. Please try again.");
+                return;
+            }
             // Must be ready
             if (!IsReady())
                 throw new Exception(notReadyExceptionText);
@@ -583,7 +593,7 @@ namespace DaggerfallWorkshop.Game.Serialization
         /// </summary>
         public static void CacheScene(string sceneName)
         {
-            if (!sceneUnloaded)
+            if (!sceneUnloaded && !global::MultiplayerPropertyManager.IsGuestScene(sceneName))
                 Instance.stateManager.CacheScene(sceneName);
         }
 
@@ -592,7 +602,7 @@ namespace DaggerfallWorkshop.Game.Serialization
         /// </summary>
         public static void RestoreCachedScene(string sceneName)
         {
-            if (!sceneUnloaded)
+            if (!sceneUnloaded && !global::MultiplayerPropertyManager.IsGuestScene(sceneName))
                 Instance.StartCoroutine(Instance.RestoreCachedSceneNextFrame(sceneName));
         }
 
@@ -601,7 +611,7 @@ namespace DaggerfallWorkshop.Game.Serialization
             // Wait another frame so everthing has a chance to register
             yield return new WaitForEndOfFrame();
             // Restore the scene from cache
-            stateManager.RestoreCachedScene(sceneName);
+            if (!global::MultiplayerPropertyManager.IsGuestScene(sceneName)) stateManager.RestoreCachedScene(sceneName);
         }
 
         /// <summary>

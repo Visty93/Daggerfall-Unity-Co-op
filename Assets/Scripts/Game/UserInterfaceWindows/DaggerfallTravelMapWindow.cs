@@ -2164,7 +2164,8 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
                         return "this command only has an effect when outside";
                     }
 
-                    revealUndiscoveredLocations = true;
+                    Wenzil.Console.ConsoleCheatState.Set(typeof(DaggerfallTravelMapWindow), "revealUndiscoveredLocations",
+                        () => revealUndiscoveredLocations, value => revealUndiscoveredLocations = value, true);
                     return "undiscovered locations have been revealed (temporary) on the travelmap";
                 }
             }
@@ -2183,7 +2184,8 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
                         return "this command only has an effect when outside";
                     }
 
-                    revealUndiscoveredLocations = false;
+                    Wenzil.Console.ConsoleCheatState.Set(typeof(DaggerfallTravelMapWindow), "revealUndiscoveredLocations",
+                        () => revealUndiscoveredLocations, value => revealUndiscoveredLocations = value, false);
                     return "undiscovered locations have been hidden on the travelmap again";
                 }
 

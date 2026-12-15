@@ -501,6 +501,7 @@ namespace DaggerfallWorkshop.Game.Entity
             if (!preventEnemySpawns)
             {
                 bool updatedGuards = false;
+                bool guardRespawnInProgress = GuardHostility.IsLocalFullRespawnInProgress();
 
                 for (uint l = 0; l < (gameMinutes - lastGameMinutes); ++l)
                 {
@@ -516,21 +517,25 @@ namespace DaggerfallWorkshop.Game.Entity
 
                     // Handle guards appearing for low-legal rep player
                     int regionIndex = GameManager.Instance.PlayerGPS.CurrentRegionIndex;
-                    if (regionData[regionIndex].LegalRep < -10 && Dice100.SuccessRoll(5))
+                    if (!guardRespawnInProgress && regionData[regionIndex].LegalRep < -10 && Dice100.SuccessRoll(5))
                     {
+                        if (IsMultiplayerGuardSpawningActive() && crimeCommitted != Crimes.Criminal_Conspiracy)
+                            Debug.Log($"[GUARDS][Crime] low-legal-rep player={PlayerMultiplayer.GetLocalPlayer()?.netId} old={crimeCommitted} new={Crimes.Criminal_Conspiracy} legalRep={regionData[regionIndex].LegalRep}");
                         crimeCommitted = Crimes.Criminal_Conspiracy;
                         SpawnCityGuards(false);
                     }
 
                     // Handle guards appearing for banished player
-                    if ((regionData[regionIndex].SeverePunishmentFlags & 1) != 0 && Dice100.SuccessRoll(10))
+                    if (!guardRespawnInProgress && (regionData[regionIndex].SeverePunishmentFlags & 1) != 0 && Dice100.SuccessRoll(10))
                     {
+                        if (IsMultiplayerGuardSpawningActive() && crimeCommitted != Crimes.Criminal_Conspiracy)
+                            Debug.Log($"[GUARDS][Crime] banishment player={PlayerMultiplayer.GetLocalPlayer()?.netId} old={crimeCommitted} new={Crimes.Criminal_Conspiracy}");
                         crimeCommitted = Crimes.Criminal_Conspiracy;
                         SpawnCityGuards(false);
                     }
 
                     // If enemy guards have been spawned, any new NPC guards should be made into enemyMobiles
-                    if (!updatedGuards)
+                    if (!updatedGuards && !guardRespawnInProgress)
                         MakeNPCGuardsIntoEnemiesIfGuardsSpawned();
 
                     updatedGuards = true;
@@ -550,7 +555,9 @@ namespace DaggerfallWorkshop.Game.Entity
             HandleStartingCrimeGuildQuests();
 
             // Reset surrender to guards dialogue if no guards are nearby
-            if (haveShownSurrenderToGuardsDialogue && GameManager.Instance.HowManyEnemiesOfType(MobileTypes.Knight_CityWatch, true) == 0)
+            if (haveShownSurrenderToGuardsDialogue && (IsMultiplayerGuardSpawningActive()
+                ? !GuardHostility.HasLocalHostileGuardForSurrender()
+                : GameManager.Instance.HowManyEnemiesOfType(MobileTypes.Knight_CityWatch, true) == 0))
             {
                 haveShownSurrenderToGuardsDialogue = false;
             }
@@ -648,6 +655,52 @@ namespace DaggerfallWorkshop.Game.Entity
             return Mirror.NetworkClient.active || Mirror.NetworkServer.active;
         }
 
+        public void ResolveMultiplayerGuardEncounter()
+        {
+            if (!IsMultiplayerGuardSpawningActive()) return;
+            pendingGuardNpcRequests.Clear();
+            guardsArriveCountdown = 0f;
+            guardsArriveCountdownLocation = null;
+            haveShownSurrenderToGuardsDialogue = false;
+            var pm = PlayerMultiplayer.GetLocalPlayer();
+            if (pm != null) pm.ResolveLocalGuardEncounter();
+        }
+
+        private uint nextGuardNpcTicket;
+        private readonly Dictionary<uint, GameObject[]> pendingGuardNpcRequests = new Dictionary<uint, GameObject[]>();
+
+        private void RequestMultiplayerGuardWave(PlayerMultiplayer pm, List<Vector3> positions,
+            List<Vector3> forwards, List<GameObject> npcObjects, bool interior, bool reinforcement)
+        {
+            if (pm == null || positions.Count == 0) return;
+            // Only keep the current request. A later request or resolved crime invalidates
+            // any old NPC deactivation acknowledgement.
+            pendingGuardNpcRequests.Clear();
+            uint ticket = ++nextGuardNpcTicket;
+            if (ticket == 0) ticket = ++nextGuardNpcTicket;
+            pendingGuardNpcRequests[ticket] = npcObjects.ToArray();
+            bool[] convertMobileGuard = new bool[positions.Count];
+            for (int i = 0; i < convertMobileGuard.Length && i < npcObjects.Count; i++)
+            {
+                MobilePersonNPC npc = npcObjects[i] ? npcObjects[i].GetComponent<MobilePersonNPC>() : null;
+                convertMobileGuard[i] = npc != null && npc.IsGuard;
+            }
+            pm.CmdRequestGuardWaveWithNpcConversions(positions.ToArray(), forwards.ToArray(), interior, reinforcement, ticket, convertMobileGuard);
+            SetMultiplayerGuardRequestCooldown();
+        }
+
+        public void ConfirmMultiplayerGuardWave(uint ticket, int[] spawnedIndices)
+        {
+            if (!pendingGuardNpcRequests.TryGetValue(ticket, out var npcs)) return;
+            pendingGuardNpcRequests.Remove(ticket);
+            if (spawnedIndices == null) return;
+            foreach (int i in spawnedIndices)
+            {
+                if (i >= 0 && i < npcs.Length && npcs[i] != null && npcs[i].activeInHierarchy)
+                    npcs[i].SetActive(false);
+            }
+        }
+
         private int GetActiveCityWatchGuardCount()
         {
             return GameManager.Instance.HowManyEnemiesOfType(MobileTypes.Knight_CityWatch, false, true);
@@ -692,17 +745,18 @@ public void SpawnCityGuards(bool immediateSpawn)
 
     // Shared MP throttle. Pure clients and hosts both pass through here, so a rare
     // per-frame quest/crime re-entry cannot create a new guard wave every frame.
-    if (multiplayerGuardSpawningActive && Time.unscaledTime < nextGuardRequestTime)
+    if (multiplayerGuardSpawningActive && (Arrested || InPrison ||
+        GuardHostility.IsLocalFullRespawnInProgress() || Time.unscaledTime < nextGuardRequestTime))
         return;
 
-    // ---- CLIENT PATH: compute positions & ask server; never spawn locally ----
-    if (Mirror.NetworkClient.active && !Mirror.NetworkServer.active)
+    // All MP waves use the same server cap/reuse path, including the listen host.
+    if (Mirror.NetworkClient.active || Mirror.NetworkServer.active)
     {
         // throttle so we don't spam the server if caller loops this
         if (Time.unscaledTime < nextGuardRequestTime)
             return;
 
-        PlayerMultiplayer pm = PlayerMultiplayer.localPlayer ?? UnityEngine.Object.FindObjectOfType<PlayerMultiplayer>();
+        PlayerMultiplayer pm = PlayerMultiplayer.GetLocalPlayer();
         if (pm != null)
         {
             var enterExit = GameManager.Instance.PlayerEnterExit;
@@ -721,6 +775,7 @@ public void SpawnCityGuards(bool immediateSpawn)
             // We’ll collect exact positions+forwards like SP would have used.
             var posList = new System.Collections.Generic.List<Vector3>(6);
             var fwdList = new System.Collections.Generic.List<Vector3>(6);
+            var npcList = new List<GameObject>(6);
 
             // Only spawn if player is not in a dungeon
             if (!enterExit.IsPlayerInsideDungeon)
@@ -741,10 +796,10 @@ public void SpawnCityGuards(bool immediateSpawn)
                             posList.Add(lowestDoorPos);
                             // Classic uses Vector3.forward as facing for interior spawn
                             fwdList.Add(Vector3.forward);
+                            npcList.Add(null);
                         }
 
-                        pm.CmdRequestGuardSpawnAtPositions(posList.ToArray(), fwdList.ToArray(), isInteriorAtRequest);
-                        SetMultiplayerGuardRequestCooldown();
+                        RequestMultiplayerGuardWave(pm, posList, fwdList, npcList, isInteriorAtRequest, false);
                         return;
                     }
                 }
@@ -774,7 +829,7 @@ public void SpawnCityGuards(bool immediateSpawn)
                                         posList.Add(pop.npc.transform.position);
                                         fwdList.Add(pop.npc.transform.forward);
                                         guardsSpawnedFromNPCs++;
-                                        pop.npc.gameObject.SetActive(false);
+                                        npcList.Add(pop.npc.gameObject);
                                     }
                                     // Non-guards with angle & 25% chance (classic)
                                     else if (Vector3.Angle(directionToMobile, GameManager.Instance.PlayerMotor.transform.forward) >= 105.469f
@@ -782,6 +837,7 @@ public void SpawnCityGuards(bool immediateSpawn)
                                     {
                                         posList.Add(pop.npc.transform.position);
                                         fwdList.Add(pop.npc.transform.forward);
+                                        npcList.Add(null);
                                         guardsSpawnedFromNPCs++;
                                     }
                                 }
@@ -795,12 +851,12 @@ public void SpawnCityGuards(bool immediateSpawn)
                                 BuildGuardRingAroundPlayer(GameManager.Instance.PlayerMotor.transform, count, out var ringPos, out var ringFwd);
                                 posList.AddRange(ringPos);
                                 fwdList.AddRange(ringFwd);
+                                for (int i = 0; i < ringPos.Length; i++) npcList.Add(null);
                             }
 
                             if (posList.Count > 0)
                             {
-                                pm.CmdRequestGuardSpawnAtPositions(posList.ToArray(), fwdList.ToArray(), isInteriorAtRequest);
-                                SetMultiplayerGuardRequestCooldown();
+                                RequestMultiplayerGuardWave(pm, posList, fwdList, npcList, isInteriorAtRequest, false);
                             }
                             return;
                         }
@@ -838,10 +894,8 @@ public void SpawnCityGuards(bool immediateSpawn)
                                     // Spawn 1 guard from this guard NPC, like classic
                                     posList.Add(pop.npc.transform.position);
                                     fwdList.Add(pop.npc.transform.forward);
-                                    pop.npc.gameObject.SetActive(false);
-
-                                    pm.CmdRequestGuardSpawnAtPositions(posList.ToArray(), fwdList.ToArray(), isInteriorAtRequest);
-                                    SetMultiplayerGuardRequestCooldown();
+                                    npcList.Add(pop.npc.gameObject);
+                                    RequestMultiplayerGuardWave(pm, posList, fwdList, npcList, isInteriorAtRequest, false);
                                     return;
                                 }
                             }
@@ -858,7 +912,9 @@ public void SpawnCityGuards(bool immediateSpawn)
                 }
             }
 
-            // No valid location/population path: do not request guards from a pure client.
+            // The original path intentionally does not generate a wave without a
+            // valid location/population. Reuse an existing guard if one is nearby.
+            if (immediateSpawn) pm.CmdReuseCityGuards(isInteriorAtRequest);
         }
 
         SetMultiplayerGuardRequestCooldown(); // small client-side cooldown
@@ -1011,12 +1067,15 @@ public void SpawnCityGuards(bool immediateSpawn)
 // Single-guard spawn. On client this just relays to server, on host/SP it spawns locally.
 public GameObject SpawnCityGuard(Vector3 position, Vector3 direction)
 {
-    if (Mirror.NetworkClient.active && !Mirror.NetworkServer.active)
+    if (IsMultiplayerGuardSpawningActive())
     {
-        PlayerMultiplayer pm = PlayerMultiplayer.localPlayer ?? UnityEngine.Object.FindObjectOfType<PlayerMultiplayer>();
+        if (GuardHostility.IsLocalFullRespawnInProgress()) return null;
+        PlayerMultiplayer pm = PlayerMultiplayer.GetLocalPlayer();
         if (pm != null)
         {
             bool isInterior = GameManager.Instance.PlayerEnterExit.IsPlayerInsideBuilding;
+            if (Mirror.NetworkServer.active)
+                return pm.ServerSpawnSingleCityGuard(position, direction, isInterior);
             pm.CmdSpawnCityGuard(position, direction, isInterior);
         }
         return null; // client never spawns locally
@@ -1085,11 +1144,14 @@ private static void BuildGuardRingAroundPlayer(Transform player, int count, out 
 
         void MakeNPCGuardsIntoEnemiesIfGuardsSpawned()
         {
-            int activeCityWatchGuards = GameManager.Instance.HowManyEnemiesOfType(MobileTypes.Knight_CityWatch, true);
-            if (activeCityWatchGuards <= 0)
-                return;
-
             bool multiplayerGuardSpawningActive = IsMultiplayerGuardSpawningActive();
+            int activeCityWatchGuards = multiplayerGuardSpawningActive
+                ? GuardHostility.CountLocalHostileGuards()
+                : GameManager.Instance.HowManyEnemiesOfType(MobileTypes.Knight_CityWatch, true);
+            if (activeCityWatchGuards <= 0) return;
+            if (multiplayerGuardSpawningActive &&
+                (CrimeCommitted == Crimes.None || Arrested || InPrison ||
+                 Time.unscaledTime < nextGuardRequestTime)) return;
             int guardSpawnBudget = multiplayerGuardSpawningActive
                 ? Mathf.Max(0, PlayerMultiplayer.SERVER_MAX_GUARDS_PER_REQUESTER - activeCityWatchGuards)
                 : int.MaxValue;
@@ -1104,6 +1166,29 @@ private static void BuildGuardRingAroundPlayer(Transform player, int count, out 
             PopulationManager populationManager = dfLocation.GetComponent<PopulationManager>();
             if (populationManager == null)
                 return;
+
+            if (multiplayerGuardSpawningActive)
+            {
+                var pm = PlayerMultiplayer.GetLocalPlayer();
+                if (pm == null) return;
+                var positions = new List<Vector3>();
+                var forwards = new List<Vector3>();
+                var npcs = new List<GameObject>();
+                foreach (var pop in populationManager.PopulationPool)
+                {
+                    if (!pop.npc || !pop.npc.isActiveAndEnabled || !pop.npc.IsGuard) continue;
+                    positions.Add(pop.npc.transform.position);
+                    forwards.Add(pop.npc.transform.forward);
+                    npcs.Add(pop.npc.gameObject);
+                    if (positions.Count >= guardSpawnBudget) break;
+                }
+                if (positions.Count > 0)
+                {
+                    RequestMultiplayerGuardWave(pm, positions, forwards, npcs,
+                        GameManager.Instance.PlayerEnterExit.IsPlayerInsideBuilding, true);
+                }
+                return;
+            }
 
             for (int i = 0; i < populationManager.PopulationPool.Count; i++)
             {
@@ -2678,6 +2763,11 @@ private static void BuildGuardRingAroundPlayer(Transform player, int count, out 
                 GameManager.Instance.PlayerEnterExit.TransitionExterior(true);
 
             arrested = true;
+            if (IsMultiplayerGuardSpawningActive())
+            {
+                guardsArriveCountdown = 0f;
+                guardsArriveCountdownLocation = null;
+            }
             halfOfLegalRepPlayerLostFromCrime = (short)(reputationLossPerCrime[(int)crimeCommitted] / 2);
             DaggerfallUI.PostMessage(DaggerfallUIMessages.dfuiOpenCourtWindow);
         }
@@ -2688,7 +2778,10 @@ private static void BuildGuardRingAroundPlayer(Transform player, int count, out 
             RacialOverrideEffect racialOverride = GameManager.Instance.PlayerEffectManager.GetRacialOverrideEffect();
             bool suppressCrime = racialOverride != null && racialOverride.SuppressCrime;
 
+            Crimes previous = crimeCommitted;
             crimeCommitted = (!suppressCrime) ? crime : Crimes.None;
+            if (previous != crimeCommitted && IsMultiplayerGuardSpawningActive())
+                Debug.Log($"[GUARDS][Crime] assignment player={PlayerMultiplayer.GetLocalPlayer()?.netId} old={previous} new={crimeCommitted}");
 
             RaiseOnCrimeUpdateEvent(crimeCommitted);
         }

@@ -279,7 +279,8 @@ namespace DaggerfallWorkshop.Game
             static string PerfectExecute(params string[] args)
             {
                 var climbingMotor = GameManager.Instance.ClimbingMotor;
-                GameManager.Instance.ClimbingMotor.perfectClimbing = !GameManager.Instance.ClimbingMotor.perfectClimbing;
+                ConsoleCheatState.Set(climbingMotor, "perfectClimbing", () => climbingMotor.perfectClimbing,
+                    value => climbingMotor.perfectClimbing = value, !climbingMotor.perfectClimbing);
 
                 return "Perfect climbing is now " + (climbingMotor.perfectClimbing ? "on" : "off");
             }

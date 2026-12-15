@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Generic;
 using UnityEngine;
 using DaggerfallWorkshop.Game;
 using DaggerfallWorkshop.Game.UserInterface;
@@ -34,6 +35,11 @@ public class HudMultiplayer : MonoBehaviour
     bool modeButtonWired;
     // Appearance controls live in their own local-only submenu. Only the launcher
     // belongs to the original vertical options list.
+    GameObject propertyPermissionsLauncher, propertyPermissionsPanel;
+    GameObject propertyPermissionsBack;
+    readonly List<GameObject> propertyPermissionRows=new List<GameObject>();
+    readonly List<uint> propertyPermissionBits=new List<uint>();
+    readonly List<GameObject> propertyPermissionButtons=new List<GameObject>();
     GameObject paperdollDisplayButton;
     GameObject paperdollSettingsPanel;
     GameObject paperdollModeButton;
@@ -101,6 +107,7 @@ public class HudMultiplayer : MonoBehaviour
         BuildLootSettings();
         BuildHostModMatching();
         BuildReorganizedSettingsNavigation();
+        BuildPropertyPermissionsSetting();
         RefreshLegacyOptionsAvailability();
         FitOptionsPanelToCanvas();
         StartCoroutine(Check());
@@ -138,6 +145,7 @@ public class HudMultiplayer : MonoBehaviour
             bool connectionBusy = connected || NetworkClient.active || (steamLobby != null && steamLobby.IsBusy);
             RefreshLegacyOptionsAvailability();
             RefreshPaperdollDisplaySetting();
+            if(propertyPermissionsPanel!=null && propertyPermissionsPanel.activeSelf) RefreshPropertyPermissions();
             RefreshHostQuestDefaultsSetting();
             if (hostGeneralSettingsPanel != null && hostGeneralSettingsPanel.activeSelf)
                 RefreshGeneralHostSettings();
@@ -242,6 +250,8 @@ public class HudMultiplayer : MonoBehaviour
             ScaleOptionsPage(hostServerRulesPanel, 550f, 425f);
         else if (hostQuestDefaultsPanel != null && hostQuestDefaultsPanel.activeSelf)
             ScaleOptionsPage(hostQuestDefaultsPanel, 550f, 500f);
+        else if (propertyPermissionsPanel != null && propertyPermissionsPanel.activeSelf)
+            ScaleOptionsPage(propertyPermissionsPanel, 560f, 500f);
         else if (paperdollSettingsPanel != null && paperdollSettingsPanel.activeSelf)
             ScaleOptionsPage(paperdollSettingsPanel, 510f, 500f);
         else if (respawnSettingsPanel != null && respawnSettingsPanel.activeSelf)
@@ -1007,6 +1017,79 @@ public class HudMultiplayer : MonoBehaviour
 
     // Available offline, for listen-hosts, and for every connected client.
     // This is local presentation only: it must never update synchronized host settings.
+    // Owner-local preferences, not synchronized host settings. Optional rows are
+    // supplied by their feature's helper, never hard-coded in this HUD.
+    void BuildPropertyPermissionsSetting()
+    {
+        if(options==null || existingOptionsPanel==null || canvas==null) return;
+        propertyPermissionsLauncher=Instantiate(options,existingOptionsPanel.transform);
+        propertyPermissionsLauncher.name="Property permissions launcher";
+        propertyPermissionsLauncher.transform.SetSiblingIndex(1);
+        var rect=propertyPermissionsLauncher.GetComponent<RectTransform>();
+        if(rect!=null) rect.sizeDelta=new Vector2(220,40);
+        var button=propertyPermissionsLauncher.GetComponent<UnityEngine.UI.Button>();
+        if(button!=null)
+        {
+            button.onClick=new UnityEngine.UI.Button.ButtonClickedEvent();
+            button.onClick.AddListener(OpenPropertyPermissions);
+        }
+        SetButtonText(propertyPermissionsLauncher,"Property permissions...");
+        propertyPermissionsLauncher.SetActive(true);
+        var panel=CreateOptionsPage("Property permissions panel","Property permissions",560,500);
+        propertyPermissionsPanel=panel.gameObject;
+        SettingsText(panel,"Your houses and ships - local owner preferences",new Vector2(510,26),new Vector2(0,-54),15);
+        propertyPermissionsBack=CreateAppearanceOptionButton(panel,"Back to multiplayer options","Back",-415f,ClosePropertyPermissions);
+        propertyPermissionsBack.GetComponent<RectTransform>().sizeDelta=new Vector2(150,40);
+        propertyPermissionsPanel.SetActive(false);
+    }
+    void OpenPropertyPermissions()
+    {
+        if(propertyPermissionsPanel==null || existingOptionsPanel==null) return;
+        RefreshPropertyPermissions();
+        existingOptionsPanel.SetActive(false);
+        propertyPermissionsPanel.SetActive(true);
+        ScaleOptionsPage(propertyPermissionsPanel,560,500);
+    }
+    void ClosePropertyPermissions()
+    {
+        if(propertyPermissionsPanel!=null) propertyPermissionsPanel.SetActive(false);
+        if(existingOptionsPanel!=null) existingOptionsPanel.SetActive(true);
+        FitOptionsPanelToCanvas();
+    }
+    void RefreshPropertyPermissions()
+    {
+        if(propertyPermissionsPanel==null) return;
+        var entries=MultiplayerPropertyManager.GetPermissionOptions();
+        bool rebuild=entries.Count!=propertyPermissionBits.Count;
+        for(int i=0;!rebuild&&i<entries.Count;i++) if(entries[i].Bit!=propertyPermissionBits[i]) rebuild=true;
+        if(rebuild)
+        {
+            foreach(var row in propertyPermissionRows) { row.SetActive(false); Destroy(row); }
+            propertyPermissionRows.Clear(); propertyPermissionBits.Clear(); propertyPermissionButtons.Clear();
+            for(int i=0;i<entries.Count;i++)
+            {
+                var entry=entries[i]; uint bit=entry.Bit;
+                float y=-96f-i*108f;
+                var button=CreateAppearanceOptionButton(propertyPermissionsPanel.transform,"Permission "+bit,entry.Label,y,()=>
+                {
+                    MultiplayerPropertyManager.SetLocalPermission(bit,!MultiplayerPropertyManager.GetLocalPermission(bit));
+                    RefreshPropertyPermissions();
+                });
+                button.GetComponent<RectTransform>().sizeDelta=new Vector2(510,45);
+                var description=SettingsText(propertyPermissionsPanel.transform,entry.Description,new Vector2(500,46),new Vector2(0,y-47f),15);
+                propertyPermissionRows.Add(button); propertyPermissionRows.Add(description.gameObject);
+                propertyPermissionBits.Add(bit); propertyPermissionButtons.Add(button);
+            }
+        }
+        for(int i=0;i<entries.Count;i++)
+            SetButtonText(propertyPermissionButtons[i],entries[i].Label+": "+(MultiplayerPropertyManager.GetLocalPermission(entries[i].Bit)?"On":"Off"));
+        // No empty mod-specific row is shown when its provider is unavailable.
+        var panel=propertyPermissionsPanel.GetComponent<RectTransform>();
+        float backY=-100f-entries.Count*108f;
+        propertyPermissionsBack.GetComponent<RectTransform>().anchoredPosition=new Vector2(0,backY);
+        panel.sizeDelta=new Vector2(560,-backY+60f);
+    }
+
     void BuildPaperdollDisplaySetting()
     {
         if (options == null || existingOptionsPanel == null || canvas == null)
@@ -1128,6 +1211,7 @@ public class HudMultiplayer : MonoBehaviour
             (hostGeneralSettingsPanel != null && hostGeneralSettingsPanel.activeSelf) ||
             (hostServerRulesPanel != null && hostServerRulesPanel.activeSelf) ||
             (paperdollSettingsPanel != null && paperdollSettingsPanel.activeSelf) ||
+            (propertyPermissionsPanel != null && propertyPermissionsPanel.activeSelf) ||
             (respawnSettingsPanel != null && respawnSettingsPanel.activeSelf) ||
             (advancedRespawnSettingsPanel != null && advancedRespawnSettingsPanel.activeSelf) ||
             (hostQuestDefaultsPanel != null && hostQuestDefaultsPanel.activeSelf) ||
@@ -1136,6 +1220,7 @@ public class HudMultiplayer : MonoBehaviour
         if (hostGeneralSettingsPanel != null) hostGeneralSettingsPanel.SetActive(false);
         if (hostServerRulesPanel != null) hostServerRulesPanel.SetActive(false);
         if (paperdollSettingsPanel != null) paperdollSettingsPanel.SetActive(false);
+        if (propertyPermissionsPanel != null) propertyPermissionsPanel.SetActive(false);
         if (respawnSettingsPanel != null) respawnSettingsPanel.SetActive(false);
         if (advancedRespawnSettingsPanel != null) advancedRespawnSettingsPanel.SetActive(false);
         if (hostQuestDefaultsPanel != null) hostQuestDefaultsPanel.SetActive(false);

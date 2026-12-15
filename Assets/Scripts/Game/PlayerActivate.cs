@@ -723,6 +723,9 @@ namespace DaggerfallWorkshop.Game
                 {
                     // Discover building
                     GameManager.Instance.PlayerGPS.DiscoverBuilding(building.buildingKey);
+                    if (global::MultiplayerPropertyManager.TryEnterHouse(playerGPS.CurrentMapID, door.buildingKey,
+                        () => TransitionInterior(doorOwner, door, true)))
+                        return;
 
                     // Handle clicking exterior door with Open spell active
                     var isBrokenIn = isBash; // Breaking in can be done via unlocking or bashing.
@@ -1082,6 +1085,7 @@ namespace DaggerfallWorkshop.Game
                 DaggerfallUI.SetMidScreenText(TextManager.Instance.GetLocalizedText("youAreTooFarAway"));
                 return;
             }
+            if (!global::MultiplayerPropertyStorage.AllowActivate(loot)) return;
             Random.InitState(Time.frameCount);
             // Only RandomTreasure / HouseContainers in an MP area are handled.
             // CorpseMarker and DroppedLoot bypass WorldContainerSync entirely.
@@ -1120,7 +1124,8 @@ namespace DaggerfallWorkshop.Game
                 // Handle house furniture containers: ask player if they want to look through private property
                 case LootContainerTypes.HouseContainers:
                     // Allow access for player owned interiors. (not distinguishing between ships)
-                    if ((playerEnterExit.BuildingType == DFLocation.BuildingTypes.Ship && DaggerfallBankManager.OwnsShip) ||
+                    if (global::MultiplayerPropertyManager.IsScoped ||
+                        (playerEnterExit.BuildingType == DFLocation.BuildingTypes.Ship && DaggerfallBankManager.OwnsShip) ||
                         DaggerfallBankManager.IsHouseOwned(playerEnterExit.BuildingDiscoveryData.buildingKey))
                     {
                         loot.stockedDate = 1;   // Ensure it gets serialized
@@ -1527,7 +1532,7 @@ namespace DaggerfallWorkshop.Game
             {
                 unlocked = IsBuildingOpen(type);
             }
-            else if (type == DFLocation.BuildingTypes.Ship && DaggerfallBankManager.OwnsShip)
+            else if (type == DFLocation.BuildingTypes.Ship && (DaggerfallBankManager.OwnsShip || global::MultiplayerPropertyManager.IsGuestShip))
                 unlocked = true;
 
             return unlocked;

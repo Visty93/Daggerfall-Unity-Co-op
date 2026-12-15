@@ -435,6 +435,40 @@ namespace DaggerfallWorkshop.Utility
             controller.transform.position = new Vector3(hit.point.x, hit.point.y + controller.height * 0.52f, hit.point.z);
         }
 
+        // The mobile NPC shell can still be active on the server when this guard
+        // is created. Never use an actor as its floor. Keep the existing X/Z
+        // and source height when no real floor is available in this scene.
+        private static void AlignConvertedCityGuardToGround(CharacterController controller)
+        {
+            if (!controller) return;
+            Vector3 source = controller.transform.position;
+            RaycastHit[] hits = Physics.RaycastAll(source + Vector3.up * 0.2f,
+                Vector3.down, 3f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+            float best = float.PositiveInfinity;
+            RaycastHit ground = new RaycastHit();
+            foreach (RaycastHit hit in hits)
+            {
+                Collider col = hit.collider;
+                if (!col || hit.distance >= best || hit.normal.y <= 0.25f) continue;
+                if (col.transform.IsChildOf(controller.transform) ||
+                    col.GetComponentInParent<MobilePersonNPC>() ||
+                    col.GetComponentInParent<MobilePersonMotor>() ||
+                    col.GetComponentInParent<DaggerfallEntityBehaviour>() ||
+                    col.GetComponentInParent<PlayerMultiplayer>() ||
+                    col.GetComponentInParent<CharacterController>()) continue;
+                best = hit.distance;
+                ground = hit;
+            }
+            if (float.IsPositiveInfinity(best))
+            {
+                Debug.Log($"[GUARDS][Convert] no non-actor floor at {source}; keeping source height");
+                return;
+            }
+            controller.transform.position = new Vector3(source.x,
+                ground.point.y + controller.height * 0.52f, source.z);
+            Debug.Log($"[GUARDS][Convert] floor={ground.collider.name} sourceY={source.y:F3} resultY={controller.transform.position.y:F3}");
+        }
+
         /// <summary>
         /// Instantiate a GameObject from prefab.
         /// </summary>
@@ -3072,6 +3106,21 @@ public static GameObject[] CreateFoeGameObjects(
     bool alliedToPlayer = false,
     int requesterLevel = 0)
 {
+    return CreateFoeGameObjectsCore(position, foeType, spawnCount, reaction, foeResource, alliedToPlayer, requesterLevel, false);
+}
+
+// Only used by the MP crime system when an existing mobile guard is replaced.
+public static GameObject[] CreateConvertedCityGuard(Vector3 position)
+{
+    if (!NetworkServer.active) return new GameObject[0];
+    return CreateFoeGameObjectsCore(position, MobileTypes.Knight_CityWatch, 1,
+        MobileReactions.Hostile, null, false, 0, true);
+}
+
+private static GameObject[] CreateFoeGameObjectsCore(Vector3 position, MobileTypes foeType,
+    int spawnCount, MobileReactions reaction, Foe foeResource, bool alliedToPlayer,
+    int requesterLevel, bool alignConvertedCityGuard)
+{
     List<GameObject> gameObjects = new List<GameObject>();
     int totalSpawns = Mathf.Clamp(spawnCount, 1, 8);
     int spawnScalingLevel = requesterLevel > 0 ? Mathf.Clamp(requesterLevel, 1, 100) : DaggerfallDungeon.GetLocalPlayerLevelFallback();
@@ -3169,7 +3218,7 @@ public static GameObject[] CreateFoeGameObjects(
                 // Supply the local requester before NetworkServer.Spawn. Building enemies
                 // otherwise retain isInteriorSpawn=false and are culled as exterior actors.
                 Debug.Log("[CreateFoeGameObjects] Host: spawning and calling RpcCreateFoes.");
-                GameObject[] spawnedEnemies = CreateFoeGameObjectsInternal(position, foeType, totalSpawns, reaction, foeResource, alliedToPlayer, spawnScalingLevel, multiplayer);
+                GameObject[] spawnedEnemies = CreateFoeGameObjectsInternal(position, foeType, totalSpawns, reaction, foeResource, alliedToPlayer, spawnScalingLevel, multiplayer, alignConvertedCityGuard);
 
                 multiplayer.RpcCreateFoes(position, foeType, totalSpawns, reaction, alliedToPlayer);
                 return spawnedEnemies;
@@ -3249,7 +3298,7 @@ public static GameObject[] CreateFoeGameObjects(
     }
 
     // Single-player logic (spawn normally)
-    return CreateFoeGameObjectsInternal(position, foeType, totalSpawns, reaction, foeResource, alliedToPlayer, spawnScalingLevel);
+    return CreateFoeGameObjectsInternal(position, foeType, totalSpawns, reaction, foeResource, alliedToPlayer, spawnScalingLevel, null, alignConvertedCityGuard);
 }
 
 private static List<Vector3> ComputeClientWavePositions(int count, bool isInteriorLikeBuilding)
@@ -3339,7 +3388,7 @@ public static GameObject[] CreateFoeGameObjectsInternal(Vector3 position, Mobile
     return CreateFoeGameObjectsInternal(position, foeType, spawnCount, reaction, foeResource, alliedToPlayer, spawnScalingLevel, null);
 }
 
-private static GameObject[] CreateFoeGameObjectsInternal(Vector3 position, MobileTypes foeType, int spawnCount, MobileReactions reaction, Foe foeResource, bool alliedToPlayer, int spawnScalingLevel, PlayerMultiplayer localSpawnRequester)
+private static GameObject[] CreateFoeGameObjectsInternal(Vector3 position, MobileTypes foeType, int spawnCount, MobileReactions reaction, Foe foeResource, bool alliedToPlayer, int spawnScalingLevel, PlayerMultiplayer localSpawnRequester, bool alignConvertedCityGuard = false)
 {
     List<GameObject> gameObjects = new List<GameObject>();
 
@@ -3356,7 +3405,12 @@ private static GameObject[] CreateFoeGameObjectsInternal(Vector3 position, Mobil
 
             MobileUnit mobileUnit = setupEnemy.GetMobileBillboardChild();
             if (mobileUnit.Enemy.Behaviour != MobileBehaviour.Flying)
-                GameObjectHelper.AlignControllerToGround(go.GetComponent<CharacterController>());
+            {
+                if (alignConvertedCityGuard && NetworkServer.active && foeType == MobileTypes.Knight_CityWatch)
+                    AlignConvertedCityGuardToGround(go.GetComponent<CharacterController>());
+                else
+                    GameObjectHelper.AlignControllerToGround(go.GetComponent<CharacterController>());
+            }
         }
 
         bool mpHostActive = NetworkServer.active;

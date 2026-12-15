@@ -863,6 +863,41 @@ public class EnemyWorldPosition : NetworkBehaviour
         // actual movement and teleport rebakes as before.
     }
 
+    // Corpse capture occurs between periodic world-position ticks, and usually after
+    // the enemy GameObject has been disabled (its position coroutine has stopped).
+    // Read the final unsampled movement without changing the living actor's SyncVars,
+    // authority, teleport/rebase rules or periodic update cadence.
+    public bool TryGetFinalCorpseWorldPosition(out double x, out double z)
+    {
+        x = worldX;
+        z = worldZ;
+        if (!NetworkServer.active || !isServer || !initialized || isDungeonSpawn ||
+            !string.IsNullOrEmpty(PresentationDungeonInstanceId) || BoundActorOwner() != 0 ||
+            IsRemoteClientOwnedOnServer())
+            return false;
+
+        // Dormant retained actors keep their logical coordinates even if their Unity
+        // frame is moved by streaming. Never treat that movement as knockback.
+        if (PreserveDistantExteriorCoordinates)
+        {
+            var authority = GetComponent<DynamicEnemyAuthority>();
+            if (authority != null && authority.IsAuthorityDeactivatedForRetention)
+                return false;
+        }
+
+        Vector3 delta = transform.position - lastUnityPos;
+        float distanceSquared = delta.x * delta.x + delta.z * delta.z;
+        // Match the existing movement/teleport distinction. Do not invent a final
+        // world position for a large jump, seam mismatch or invalid transform.
+        if (float.IsNaN(distanceSquared) || float.IsInfinity(distanceSquared) ||
+            distanceSquared >= TeleportRebakeThresholdUnity * TeleportRebakeThresholdUnity)
+            return false;
+
+        x += (double)delta.x * UnityToWorldUnit;
+        z += (double)delta.z * UnityToWorldUnit;
+        return true;
+    }
+
     System.Collections.IEnumerator UpdateRoutine()
     {
         while (true)
