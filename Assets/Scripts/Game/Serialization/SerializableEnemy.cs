@@ -286,6 +286,12 @@ namespace DaggerfallWorkshop.Game.Serialization
             if (!enemy)
                 return false;
 
+            if (Mirror.NetworkServer.active || Mirror.NetworkClient.active)
+            {
+                var context = enemy.GetComponent<EnemyWorldPosition>();
+                if (context != null && !context.MatchesLocalContext()) return false;
+            }
+
             // Do not let a partially initialized or mid-despawn enemy enter the save list.
             // SerializableStateManager assumes GetSaveData() returns a complete EnemyData_v1,
             // so returning false here is safer than inserting a null record into the save.

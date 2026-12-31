@@ -317,9 +317,10 @@ private const string DOWNED_CORPSE_VISUAL_OBJECT_NAME = "MP Downed Corpse Visual
 private void OnPlayerMPCurrentHealthChanged(int oldValue, int newValue)
 {
     // Existing health synchronization doubles as the cosmetic hurt trigger.
-    // SpriteMultiplayer itself ignores this unless the remote player is currently
-    // displayed as a transformed werewolf/wereboar, so normal player visuals are unchanged.
-    if (isLocalPlayer || oldValue <= 0 || newValue <= 0 || newValue >= oldValue)
+    // Only living remote players react to nonfatal damage. SpriteMultiplayer
+    // decides whether the current visual supports hurt and handles attack priority.
+    if (isLocalPlayer || LifeState != MultiplayerLifeState.Alive ||
+        oldValue <= 0 || newValue <= 0 || newValue >= oldValue)
         return;
 
     SpriteMultiplayer spriteMultiplayer = GetLifeStateSpriteMultiplayer();
@@ -1249,6 +1250,13 @@ private static readonly Dictionary<uint, float> playerGuardSpawnCooldowns = new 
             return;
         }
 
+        var sourceArea = GetComponent<PositionMultiplayer>();
+        var targetArea = targetPlayer.GetComponent<PositionMultiplayer>();
+        if (sourceArea != null && targetArea != null &&
+            (sourceArea.EnemyInterestState == PositionMultiplayer.PartyLocationState.BuildingInterior ||
+             targetArea.EnemyInterestState == PositionMultiplayer.PartyLocationState.BuildingInterior) &&
+            !ServerSharesWipeArea(sourceArea, targetArea)) return;
+
         if (!PlayerSpellMultiplayerBridge.ServerValidateFriendlyPlayerSpell(this, targetPlayer, settings, out reason))
         {
             if (Debug.isDebugBuild)
@@ -1474,6 +1482,23 @@ private static readonly Dictionary<uint, float> playerGuardSpawnCooldowns = new 
 
         ElementTypes elementType = (ElementTypes)elementTypeInt;
         TargetTypes targetType = (TargetTypes)targetTypeInt;
+
+        // Reuse this same verified remote-cast event to drive a body pose.
+        // It is independent of the existing spell sound, effects and missile;
+        // unsupported sprite families simply keep their ordinary idle/walk.
+        PlayerMultiplayer remoteCaster = sourceObject.GetComponent<PlayerMultiplayer>();
+        SpriteMultiplayer remoteSprite = remoteCaster != null
+            ? remoteCaster.GetLifeStateSpriteMultiplayer() : null;
+        if (remoteSprite != null)
+        {
+            try { remoteSprite.playSpell(); }
+            catch (Exception ex)
+            {
+                // A custom visual must never prevent the original cosmetic
+                // projectile/sound/impact path from running.
+                Debug.LogWarning("[PlayerAppearance] Remote spell pose skipped: " + ex.Message);
+            }
+        }
 
         Vector3 visualOrigin = GetRemotePlayerSpellVisualOrigin(sourceObject);
         Vector3 direction = aimDirection != Vector3.zero ? aimDirection.normalized : sourceObject.transform.forward;
@@ -2596,6 +2621,134 @@ private IEnumerator CoTraceExternallySuppliedServerFoe(GameObject go, uint spawn
         Debug.Log($"[ExternalFoeDiag][SERVER_WATCH_SURVIVED_12S] name='{go.name}' netId={spawnedNetId} pos={go.transform.position}");
 }
 
+    // Near-player exterior placement has two independent network streams:
+    // PositionMultiplayer's reliable DF coordinates and the interpolated Unity
+    // transform. A travel can update the first before the second. Use a single
+    // requester-side placement frame instead of combining those streams.
+    [Command]
+    public void CmdCreateExteriorFoeFromSnapshot(Vector3 spawnPosition, MobileTypes foeType,
+        bool alliedToPlayer, int requesterLevel, int requesterWorldX, int requesterWorldZ,
+        Vector3 requesterUnityPosition)
+    {
+        if (!isServer || connectionToClient == null || !connectionToClient.isReady)
+            return;
+
+        var requester = GetComponent<PositionMultiplayer>();
+        if (requester == null ||
+            !GameObjectHelper.EnemyDict.ContainsKey((int)foeType) ||
+            !IsFiniteExteriorFoePose(spawnPosition) || !IsFiniteExteriorFoePose(requesterUnityPosition))
+        {
+            Debug.LogWarning($"[FoeSpawnPosition] Invalid exterior spawn request net={netId} type={foeType}");
+            return;
+        }
+
+        // TryPrepareExteriorFoeSpawn publishes DF coordinates first on the same
+        // reliable command channel. Reject a snapshot from a different world area
+        // rather than using a client's unrelated coordinate frame.
+        double dfDx = (double)requester.x - requesterWorldX;
+        double dfDz = (double)requester.z - requesterWorldZ;
+        if (dfDx * dfDx + dfDz * dfDz > 4000.0 * 4000.0)
+        {
+            Debug.LogWarning($"[FoeSpawnPosition] Stale exterior request net={netId} " +
+                $"snapshotDF={requesterWorldX}/{requesterWorldZ} serverDF={requester.x}/{requester.z}");
+            return;
+        }
+
+        int spawnScalingLevel = ResolveServerPlayerLevelForSpawn(netId, requesterLevel,
+            "CmdCreateExteriorFoeFromSnapshot");
+        StartCoroutine(SpawnExteriorFoeWhenRequesterPoseReady(requester, spawnPosition, foeType,
+            alliedToPlayer, spawnScalingLevel, requesterWorldX, requesterWorldZ, requesterUnityPosition));
+    }
+
+    private static bool IsFiniteExteriorFoePose(Vector3 position)
+    {
+        // Exterior local coordinates are normally within one terrain frame.
+        // Broad sanity bounds prevent NaN/Infinity and pathological coordinates
+        // from reaching transform setters or terrain-frame normalization.
+        return Mathf.Abs(position.x) < 100000f &&
+            Mathf.Abs(position.y) < 100000f &&
+            Mathf.Abs(position.z) < 100000f;
+    }
+
+    private static float ExteriorFoeFrameDifference(float delta)
+    {
+        const float terrainFrame = 819.2f;
+        return Mathf.Repeat(delta + terrainFrame * 0.5f, terrainFrame) - terrainFrame * 0.5f;
+    }
+
+    private bool IsExteriorRequesterProxyReady(PositionMultiplayer requester, int requesterWorldX,
+        int requesterWorldZ, Vector3 requesterUnityPosition)
+    {
+        // Compare with the player's expected current local frame, allowing for
+        // walking since the request, terrain seams and ordinary interpolation.
+        float expectedX = requesterUnityPosition.x + (float)(((double)requester.x - requesterWorldX) / 40.0);
+        float expectedZ = requesterUnityPosition.z + (float)(((double)requester.z - requesterWorldZ) / 40.0);
+        Vector3 proxy = requester.transform.position;
+        float dx = ExteriorFoeFrameDifference(proxy.x - expectedX);
+        float dz = ExteriorFoeFrameDifference(proxy.z - expectedZ);
+        return dx * dx + dz * dz <= 15f * 15f && Mathf.Abs(proxy.y - requesterUnityPosition.y) <= 25f;
+    }
+
+    private IEnumerator SpawnExteriorFoeWhenRequesterPoseReady(PositionMultiplayer requester,
+        Vector3 spawnPosition, MobileTypes foeType, bool alliedToPlayer, int spawnScalingLevel,
+        int requesterWorldX, int requesterWorldZ, Vector3 requesterUnityPosition)
+    {
+        // Correct world coordinates alone do not prevent the authority manager
+        // seeing the requester at the old elevation. Give the usual transform
+        // stream time to arrive; do not teleport the player's server proxy.
+        float deadline = Time.unscaledTime + 3f;
+        bool waiting = false;
+        while (NetworkServer.active && isServer && requester != null &&
+            connectionToClient != null && connectionToClient.isReady &&
+            !IsExteriorRequesterProxyReady(requester, requesterWorldX, requesterWorldZ, requesterUnityPosition) &&
+            Time.unscaledTime < deadline)
+        {
+            if (!waiting)
+                Debug.Log($"[FoeSpawnPosition] Waiting for requester proxy net={netId} type={foeType} " +
+                    $"snapshotUnity={requesterUnityPosition} serverUnity={requester.transform.position}");
+            waiting = true;
+            yield return null;
+        }
+
+        if (!NetworkServer.active || !isServer || requester == null ||
+            connectionToClient == null || !connectionToClient.isReady)
+            yield break;
+
+        // A delayed request belongs to the original place, never to a later
+        // fast-travel destination. Drop it if the requester travelled far away
+        // while it was queued.
+        double dfDx = (double)requester.x - requesterWorldX;
+        double dfDz = (double)requester.z - requesterWorldZ;
+        if (waiting && dfDx * dfDx + dfDz * dfDz > 8192.0 * 8192.0)
+        {
+            Debug.Log($"[FoeSpawnPosition] Requester left queued exterior spawn area net={netId} type={foeType}");
+            yield break;
+        }
+
+        if (waiting)
+        {
+            bool ready = IsExteriorRequesterProxyReady(requester, requesterWorldX, requesterWorldZ, requesterUnityPosition);
+            Debug.Log($"[FoeSpawnPosition] Requester proxy wait finished net={netId} type={foeType} ready={ready} " +
+                $"snapshotUnity={requesterUnityPosition} serverUnity={requester.transform.position}");
+        }
+
+        // Even if interpolation is still lagging at the deadline, use the exact
+        // captured frame (never a stale transform) and let normal authority checks
+        // wake the correctly placed actor when the requester becomes relevant.
+        GameObject[] spawned = GameObjectHelper.CreateExteriorFoeFromRequesterSnapshot(spawnPosition,
+            foeType, alliedToPlayer, spawnScalingLevel, netId, requesterWorldX, requesterWorldZ,
+            requesterUnityPosition);
+        if (spawned == null || spawned.Length == 0 || !spawned[0])
+            yield break;
+
+        var ewp = spawned[0].GetComponent<EnemyWorldPosition>();
+        if (ewp != null)
+            Debug.Log($"[FoeSpawnPosition] Client exterior bake requester={netId} type={foeType} enemyNet={ewp.netId} " +
+                $"playerDF={requesterWorldX}/{requesterWorldZ} enemyDF={ewp.worldX}/{ewp.worldZ} " +
+                $"snapshotUnity={requesterUnityPosition} serverUnity={requester.transform.position} enemyUnity={spawned[0].transform.position}");
+        RpcCreateFoes(spawnPosition, foeType, 1, MobileReactions.Hostile, alliedToPlayer);
+    }
+
 [Command]
 public void CmdCreateFoes(
     Vector3 position,
@@ -2905,7 +3058,7 @@ private void Srv_SpawnSingleQuestFoeInternal(
             setupEnemy.ServerCaptureAuthoritativeSpawnHealth();
 
             var mobileUnit = setupEnemy.GetMobileBillboardChild();
-            if (mobileUnit != null && mobileUnit.Enemy.Behaviour != MobileBehaviour.Flying)
+            if ((!isInteriorAtRequest || siteTypeInt == (int)SiteTypes.Dungeon) && mobileUnit != null && mobileUnit.Enemy.Behaviour != MobileBehaviour.Flying)
                 GameObjectHelper.AlignControllerToGround(go.GetComponent<CharacterController>());
         }
 
@@ -3376,7 +3529,7 @@ public void CmdCreatePrivateQuestFoesWithPositions(
                 setupEnemy.ServerCaptureAuthoritativeSpawnHealth();
 
                 var mu = setupEnemy.GetMobileBillboardChild();
-                if (mu != null && mu.Enemy.Behaviour != MobileBehaviour.Flying)
+                if ((!isInteriorAtRequest || forceDungeonAtRequest) && mu != null && mu.Enemy.Behaviour != MobileBehaviour.Flying)
                     GameObjectHelper.AlignControllerToGround(go.GetComponent<CharacterController>());
             }
 
@@ -7361,3 +7514,4 @@ private Transform FindDoorOwnerFromScene(StaticDoor door)
 */
 
 }	
+

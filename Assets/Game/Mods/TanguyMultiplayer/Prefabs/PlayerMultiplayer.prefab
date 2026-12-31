@@ -198,7 +198,6 @@ GameObject:
   - component: {fileID: 5367213805832969768}
   - component: {fileID: 6199617271728817244}
   - component: {fileID: -3390816132274693223}
-  - component: {fileID: 5229931801541948171}
   - component: {fileID: 3209919402064685695}
   m_Layer: 13
   m_Name: PlayerMultiplayer
@@ -256,12 +255,21 @@ MonoBehaviour:
   - Remembering the time you spent with {0}, you feel the need to fight again by
     his side.
   dungeonData:
+    HasExactLocationIdentity: 0
+    RegionIndex: 0
+    LocationIndex: 0
+    HasAuthoritativeBlockLayout: 0
+    AuthoritativeBlockLayout: 
+    AuthoritativeBlockCount: 0
+    AuthoritativeBlockLayoutHash: 0
     ID: 0
     RegionName: 
     LocationName: 
     LocationType: 0
     DungeonType: 0
     PositionY: 0
+    PositionX: 0
+    PositionZ: 0
     RequesterNetId: 0
     DungeonNetId: 0
     IsNetworkDungeonInstance: 0
@@ -292,6 +300,7 @@ MonoBehaviour:
   PlayerMPMagicalConcealmentFlags: 0
   LifeState: 0
   LifeStateServerTime: 0
+  LocalGroupWipeUnlocked: 0
 --- !u!114 &4003312997922073087
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -1293,6 +1302,7 @@ MonoBehaviour:
   faceArchive: 
   horseMounted: 0
   lycanthropeVisualState: 0
+  paperdollCrouching: 0
   nameText: {fileID: 963891597948954120}
   torch: {fileID: 724284812834266966}
   spriteMultiplayer: {fileID: 3249992873265154161}
@@ -1403,6 +1413,9 @@ MonoBehaviour:
   m_EditorClassIdentifier: 
   syncMode: 0
   syncInterval: 0.1
+  EnemyInterestLocationKnown: 0
+  EnemyInterestState: 0
+  EnemyInterestBuildingKey: 0
   hideDistance: 9000
   sendDistance: 25
   coordinateCheckInterval: 0.1
@@ -1536,52 +1549,6 @@ MonoBehaviour:
   visualSanitizeInterval: 0.5
   disableOldBodyBlockerChild: 1
   logVisualCorrections: 0
---- !u!114 &5229931801541948171
-MonoBehaviour:
-  m_ObjectHideFlags: 0
-  m_CorrespondingSourceObject: {fileID: 0}
-  m_PrefabInstance: {fileID: 0}
-  m_PrefabAsset: {fileID: 0}
-  m_GameObject: {fileID: 4012101602302766543}
-  m_Enabled: 1
-  m_EditorHideFlags: 0
-  m_Script: {fileID: 11500000, guid: fefe20607c642fb4db7e7d1789bcca3d, type: 3}
-  m_Name: 
-  m_EditorClassIdentifier: 
-  syncMode: 0
-  syncInterval: 0.1
-  requireTransparentWindowsMod: 1
-  forceEnableForTesting: 0
-  exteriorCopyYOffset: -250
-  minimumSourceWorldY: -50
-  rebuildDelayAfterInteriorEnter: 0
-  rootFindRetrySeconds: 3
-  rootFindRetryInterval: 0.2
-  manualRefreshKey: 0
-  copyMeshRenderers: 1
-  copySpriteRenderers: 1
-  copyMobilePersonBillboards: 0
-  skipFrozenMobilePersonBillboards: 1
-  copyTerrain: 1
-  copyOnlyCurrentlyVisible: 1
-  skipNetworkAndPlayerObjects: 1
-  maxRenderersToCopy: 20000
-  hideOriginalExteriorRenderersWhileFakeIsActive: 1
-  exteriorRootNameHints:
-  - Exterior
-  - StreamingWorld
-  - DaggerfallLocation
-  - Location
-  - Terrain
-  - Buildings
-  - Flats
-  - City
-  - Town
-  - Wilderness
-  - Block
-  - RMB
-  scanAllSafeRootsIfNoHintRootsFound: 1
-  verboseLogging: 0
 --- !u!114 &3209919402064685695
 MonoBehaviour:
   m_ObjectHideFlags: 0

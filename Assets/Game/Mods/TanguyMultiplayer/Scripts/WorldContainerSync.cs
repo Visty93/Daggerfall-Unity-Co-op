@@ -952,8 +952,8 @@ public sealed class WorldContainerSync : MonoBehaviour
         if (!WorldContainerPolicy.Enabled || !Connected || loot == null || !IsNativeEligible(loot)) return true;
         if (instance == null) return true;
         uint waShip;
-        if (WarmAshesShipMultiplayerCompatibility.IsWaLoot(loot) &&
-            (!WarmAshesShipMultiplayerCompatibility.TryLootShip(loot, out waShip) || !IsBound(loot)))
+        if (WarmAshesMultiplayerCompatibility.IsWaLoot(loot) &&
+            (!WarmAshesMultiplayerCompatibility.TryLootShip(loot, out waShip) || !IsBound(loot)))
         {
             DaggerfallUI.AddHUDText("Wreck and treasure are synchronizing...");
             return false;
@@ -1087,7 +1087,7 @@ public sealed class WorldContainerSync : MonoBehaviour
         var areas = new List<string>();
         // Prioritize hull pixels so a large terrain radius cannot exhaust the
         // interest budget before distant wreck loot has been included.
-        WarmAshesShipMultiplayerCompatibility.AddInterestAreas(areas, MaxExteriorAreas);
+        WarmAshesMultiplayerCompatibility.AddInterestAreas(areas, MaxExteriorAreas);
         if (IsOutside())
         {
             var game = GameManager.Instance;
@@ -1143,7 +1143,7 @@ public sealed class WorldContainerSync : MonoBehaviour
             m.items == null || m.items.Length > MaxItemsText ||
             !ValidExteriorIdentity(m.area, m.key, m.worldX, m.worldZ, m.height) ||
             m.archive < 0 || m.record < 0) return;
-        if (m.waShipId != 0 && !WarmAshesShipMultiplayerCompatibility.ValidateLoot(
+        if (m.waShipId != 0 && !WarmAshesMultiplayerCompatibility.ValidateLoot(
             conn, m.waShipId, m.worldX, m.worldZ, m.height, false)) return;
         NotePresence(conn, m.area);
         SharedExterior c;
@@ -1170,7 +1170,7 @@ public sealed class WorldContainerSync : MonoBehaviour
         {
             // Only the first hull discoverer can add new piles to that hull's
             // layout. Other peers may bind existing piles, never add rerolls.
-            if (m.waShipId != 0 && !WarmAshesShipMultiplayerCompatibility.ValidateLoot(
+            if (m.waShipId != 0 && !WarmAshesMultiplayerCompatibility.ValidateLoot(
                 conn, m.waShipId, m.worldX, m.worldZ, m.height, true))
             {
                 conn.Send(new WcsExteriorRejected { area = m.area, key = m.key });
@@ -1339,7 +1339,7 @@ public sealed class WorldContainerSync : MonoBehaviour
             // the player has already left. Native containers may outlive it.
             if (!IsOutside() ||
                 (ActiveTerrainForArea(pending.Snapshot.area) == null &&
-                 !WarmAshesShipMultiplayerCompatibility.HullReady(pending.Snapshot.waShipId) &&
+                 !WarmAshesMultiplayerCompatibility.HullReady(pending.Snapshot.waShipId) &&
                  !HasExteriorNativeForSnapshot(pending.Snapshot)))
             {
                 pendingExterior.Remove(pair.Key);
@@ -1385,7 +1385,7 @@ public sealed class WorldContainerSync : MonoBehaviour
     bool TryApplyExteriorSnapshot(WcsExteriorSnapshot m, bool allowReplica)
     {
         // Delivery order alone is insufficient: the hull asset can fail to load.
-        if (m.waShipId != 0 && !WarmAshesShipMultiplayerCompatibility.HullReady(m.waShipId)) return false;
+        if (m.waShipId != 0 && !WarmAshesMultiplayerCompatibility.HullReady(m.waShipId)) return false;
         LocalExterior local;
         localExterior.TryGetValue(m.key, out local);
         // On a direct reply, the server may have mapped our rounded key
@@ -1424,7 +1424,7 @@ public sealed class WorldContainerSync : MonoBehaviour
         }
         GameObject terrain = ActiveTerrainForArea(m.area);
         Transform replicaParent = m.waShipId != 0
-            ? WarmAshesShipMultiplayerCompatibility.LootParent(m.waShipId)
+            ? WarmAshesMultiplayerCompatibility.LootParent(m.waShipId)
             : (terrain != null ? terrain.transform : null);
         DaggerfallLoot target = local != null ? local.Loot : null;
         if (target == null)
@@ -1479,7 +1479,7 @@ public sealed class WorldContainerSync : MonoBehaviour
                 return false;
             }
         }
-        WarmAshesShipMultiplayerCompatibility.BindLoot(target, m.waShipId);
+        WarmAshesMultiplayerCompatibility.BindLoot(target, m.waShipId);
         if (!LootCatcher.BindWorldContainer(m.lootId, m.version, target, m.items))
         {
             if (replica) Destroy(target.gameObject);
@@ -1648,7 +1648,7 @@ public sealed class WorldContainerSync : MonoBehaviour
     {
         if (!IsGenericExteriorLoot(loot) || rejectedExterior.ContainsKey(loot)) return;
         uint waShip;
-        if (!WarmAshesShipMultiplayerCompatibility.TryLootShip(loot, out waShip)) return;
+        if (!WarmAshesMultiplayerCompatibility.TryLootShip(loot, out waShip)) return;
         var preExistingSync = loot.GetComponent<LootMultiplayer>();
         if (preExistingSync != null && preExistingSync.lootId != 0 &&
             FindLocalExteriorByObject(loot) == null) return;
@@ -1728,7 +1728,7 @@ public sealed class WorldContainerSync : MonoBehaviour
         }
         ApplyNativeTreasureAppearance(native, old.TextureArchive, old.TextureRecord, c.Id);
         c.Loot = native;
-        WarmAshesShipMultiplayerCompatibility.BindLoot(native, c.WaShipId);
+        WarmAshesMultiplayerCompatibility.BindLoot(native, c.WaShipId);
         c.Replica = false;
         Destroy(old.gameObject);
         if (c.Depleted || localDepleted.Contains(c.Id)) native.gameObject.SetActive(false);
@@ -1739,7 +1739,7 @@ public sealed class WorldContainerSync : MonoBehaviour
     void SendExteriorRequest(LocalExterior c)
     {
         if (!Connected || c.Loot == null || !IsGenericInitialized(c.Loot) || c.Ready) return;
-        if (c.WaShipId != 0 && !WarmAshesShipMultiplayerCompatibility.HullReady(c.WaShipId)) return;
+        if (c.WaShipId != 0 && !WarmAshesMultiplayerCompatibility.HullReady(c.WaShipId)) return;
         // The frozen initial identity is intentional. Recomputing its rounded
         // coordinates while walking can give one physical pile several IDs.
         string contents = LootCatcher.SerializeLootItems(c.Loot);
@@ -1764,7 +1764,7 @@ public sealed class WorldContainerSync : MonoBehaviour
         {
             var c = pair.Value;
             bool sourceGone = c.Loot == null || (c.WaShipId != 0 &&
-                !WarmAshesShipMultiplayerCompatibility.HullReady(c.WaShipId)) || (c.Replica
+                !WarmAshesMultiplayerCompatibility.HullReady(c.WaShipId)) || (c.Replica
                 ? (c.WaShipId == 0 && ActiveTerrainForArea(c.Area) == null)
                 : c.Loot.transform.parent != null &&
                   !c.Loot.transform.parent.gameObject.activeInHierarchy);
@@ -2406,6 +2406,30 @@ public sealed class WorldContainerSync : MonoBehaviour
         if (!serverPresence.TryGetValue(conn, out seen))
             serverPresence[conn] = seen = new Dictionary<string, float>();
         seen[area] = Time.realtimeSinceStartup;
+    }
+
+    // Explicit Warm Ashes source save reload only. Retiring a hull generation
+    // must release its positional exterior keys; otherwise a freshly
+    // generated native WA pile at that position is rejected as a different
+    // ship ID. Preserve ALL ordinary exterior, dungeon, camp and shop state.
+    public static void ServerRetireWaShip(uint shipId)
+    {
+        if (!NetworkServer.active || shipId == 0) return;
+        int retired = 0;
+        foreach (var kv in new List<KeyValuePair<string, SharedExterior>>(serverExterior))
+        {
+            if (kv.Value.WaShipId != shipId) continue;
+            uint id = kv.Value.Id;
+            serverReaders.Remove(id);
+            serverExterior.Remove(kv.Key);
+            foreach (var interest in serverExteriorInterests.Values)
+            { interest.Bound.Remove(id); interest.LastSent.Remove(id); }
+            // Existing loot transactions defer deletion until commit/cancel;
+            // new generation has a different loot ID.
+            LootCatcher.ServerForgetWorldContainer(id);
+            retired++;
+        }
+        if (retired != 0) Debug.Log(Tag + "Retired " + retired + " WA exterior containers for hull=" + shipId);
     }
 
     void ExpireUnusedAreas()

@@ -1101,6 +1101,30 @@ namespace DaggerfallWorkshop.Game
             {
                 // Handle shop shelves: stock shelf if needed, then open trade window with activated loot container as remote target
                 case LootContainerTypes.ShopShelves:
+                    // Independent party stock: only this exact shop activation path is intercepted.
+                    if (global::ShopSync.TryOpen(loot, items =>
+                    {
+                        loot.GenerateShopStock(playerEnterExit.BuildingDiscoveryData, items, true);
+                        OnLootSpawned?.Invoke(this, new ContainerLootSpawnedEventArgs { ContainerType = loot.ContainerType, Loot = items });
+                    }, session =>
+                    {
+                        if (loot == null || (uiManager.TopWindow != null && !(uiManager.TopWindow is DaggerfallHUD))) { session.Close(); return; }
+                        if (GameManager.Instance.PlayerEnterExit.IsPlayerInsideOpenShop)
+                        {
+                            DaggerfallTradeWindow trade = (DaggerfallTradeWindow)UIWindowFactory.GetInstanceWithArgs(UIWindowType.Trade, new object[] { uiManager, null, DaggerfallTradeWindow.WindowModes.Buy, null });
+                            trade.MerchantItems = session.View;
+                            trade.PartyShopSession = session;
+                            uiManager.PushWindow(trade);
+                        }
+                        else
+                        {
+                            var inventory = DaggerfallUI.Instance.InventoryWindow;
+                            inventory.PartyShopSession = session;
+                            inventory.SetShopShelfStealing();
+                            inventory.LootTarget = loot;
+                            DaggerfallUI.PostMessage(DaggerfallUIMessages.dfuiOpenInventoryWindow);
+                        }
+                    })) return;
                     // Stock shop shelf on first access
                     if (loot.stockedDate < DaggerfallLoot.CreateStockedDate(DaggerfallUnity.Instance.WorldTime.Now))
                     {

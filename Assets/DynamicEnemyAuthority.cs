@@ -72,7 +72,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
     [Tooltip("Max Daggerfall X/Z distance before enemy is destroyed entirely (DF units).")]
     public float destroyDistance = 300f;
 
-    // Optional exterior retention policy. Zero preserves the normal DF+Y checks.
+    // Optional exterior retention radius. Zero uses destroyDistance in the horizontal plane.
     // Set by compatibility adapters BEFORE network spawn, in raw DF world units.
     [System.NonSerialized] public float HorizontalRetentionDistanceDF;
     public bool IsAuthorityDeactivatedForRetention => authorityDeactivated;
@@ -101,8 +101,8 @@ public class DynamicEnemyAuthority : NetworkBehaviour
             netIdentity.connectionToClient != initialExteriorOwner || !initialExteriorOwner.isReady ||
             initialExteriorOwner.identity == null) return false;
         var position = initialExteriorOwner.identity.GetComponent<PositionMultiplayer>();
-        if (position == null || position.PartyCurrentLocationState == PositionMultiplayer.PartyLocationState.BuildingInterior ||
-            position.PartyCurrentLocationState == PositionMultiplayer.PartyLocationState.DungeonInterior) return false;
+        if (position == null || position.EnemyInterestState == PositionMultiplayer.PartyLocationState.BuildingInterior ||
+            position.EnemyInterestState == PositionMultiplayer.PartyLocationState.DungeonInterior) return false;
         double dx = ((double)position.x - worldPosition.worldX) * unityPerDF;
         double dz = ((double)position.z - worldPosition.worldZ) * unityPerDF;
         if (dx * dx + dz * dz > 125.0 * 125.0 ||
@@ -303,6 +303,20 @@ public class DynamicEnemyAuthority : NetworkBehaviour
     // a Dungeon object exists in scene; do not let that force Y-only culling/targeting above ground.
     private const float NetworkDungeonModeYThreshold = -300f;
     private bool localPerPlayerCulled = false;
+
+    // TEMPORARY LSO regression test. Apply only to the actual local owner of a
+    // persistent companion, never to another player's replica or ordinary enemies.
+    // Leave global authority/deactivation, network ownership and context sync alone.
+    private const bool LocalCompanionPresentationTest = true;
+    private const bool CompanionPresentationTestDiagnostics = true;
+    private bool IsLocalCompanionPresentationTestActor()
+    {
+        if (!LocalCompanionPresentationTest || !NetworkClient.active || netId == 0 ||
+            !hasAuthority || persistentOwnerPlayerNetId == 0) return false;
+        PlayerMultiplayer player = PlayerMultiplayer.localPlayer;
+        return player != null && player.isLocalPlayer && player.netId == persistentOwnerPlayerNetId;
+    }
+
     public bool IsLocalPresentationSuspended => authorityDeactivated || localPerPlayerCulled ||
         (netId != 0 && NetworkServer.active && !NetworkClient.active);
     // Suspend Unity ticks only for hidden observers; networking stays alive.
@@ -332,7 +346,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         bool suspend = retainedRuntimeStarted && netId != 0 &&
             (NetworkServer.active || NetworkClient.active) && !visible &&
             Time.time - spawnTime >= LocalPerPlayerCullSpawnGrace &&
-            presentationMotor != null && !presentationMotor.ShouldSimulateMotor();
+            ShouldSuspendHiddenNativeWork();
         if (!observerComponentsCached)
         {
             if (!suspend) return;
@@ -345,7 +359,14 @@ public class DynamicEnemyAuthority : NetworkBehaviour
             observerAttack.RefreshObserverCombatOwnership();
         // Custom subclasses may have their own lifecycle or observer work.
         if (presentationMotor != null && presentationMotor.GetType() == typeof(EnemyMotor))
-            SetObserverTickSuspended(presentationMotor, suspend, ref suspendedMotor);
+        {
+            // Global deactivation owns the motor's disabled state until its wake hook.
+            // Do not turn it back on merely because observer eligibility has ended.
+            if (!suspend && authorityDeactivated)
+                suspendedMotor = false;
+            else
+                SetObserverTickSuspended(presentationMotor, suspend, ref suspendedMotor);
+        }
         if (observerSenses != null && observerSenses.GetType() == typeof(EnemySenses))
             SetObserverTickSuspended(observerSenses, suspend, ref suspendedSenses);
         if (observerAttack != null && observerAttack.GetType() == typeof(EnemyAttack))
@@ -363,6 +384,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
 
     private void OnDisable()
     {
+        RestoreObserverChildren();
         RestoreObserverRuntime();
         RestoreObserverCollisions();
         RestoreHiddenObserverTicks();
@@ -390,6 +412,28 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         RestoreObserverRuntime();
     }
 
+    // A retained enemy can fall back to the host/dedicated server when its last
+    // nearby simulator leaves. The server is now technically authoritative, so
+    // EnemyMotor.ShouldSimulateMotor() returns true, even though the global
+    // authorityDeactivated state explicitly prevents simulation. Treat ONLY that
+    // inactive fallback as a hidden observer for native tick/collision suspension.
+    // Do not change ShouldSimulateMotor(): combat/authority callers rely on it.
+    private bool IsInactiveServerFallbackOwner()
+    {
+        if (!NetworkServer.active || !authorityDeactivated || netIdentity == null ||
+            HasLocalOwnershipClaim || persistentOwnerPlayerNetId != 0)
+            return false;
+
+        NetworkConnection owner = netIdentity.connectionToClient;
+        return owner == null || owner == NetworkServer.localConnection;
+    }
+
+    private bool ShouldSuspendHiddenNativeWork()
+    {
+        return presentationMotor != null &&
+            (!presentationMotor.ShouldSimulateMotor() || IsInactiveServerFallbackOwner());
+    }
+
     private bool CanUseObserverRuntime(bool visible)
     {
         if (!observerRuntimeEnabled || observerRuntimeFaulted || !isActiveAndEnabled || !retainedRuntimeStarted || netId == 0 ||
@@ -398,7 +442,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
             Time.unscaledTime < observerRuntimeWakeUntil || observerPhysicsSettleDepth != 0 ||
             HasLocalOwnershipClaim || persistentOwnerPlayerNetId != 0 ||
             presentationMotor == null || presentationMotor.GetType() != typeof(EnemyMotor) ||
-            presentationMotor.ShouldSimulateMotor()) return false;
+            !ShouldSuspendHiddenNativeWork()) return false;
         var saves = DaggerfallWorkshop.Game.Serialization.SaveLoadManager.Instance;
         if (saves != null && saves.LoadInProgress) return false;
         return true;
@@ -603,6 +647,9 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         Wenzil.Console.ConsoleCommandsDatabase.RegisterCommand("enemyobserver",
             "Inspect or toggle hidden observer runtime suspension (local process only).",
             "enemyobserver status|on|off", ObserverRuntimeCommand);
+        Wenzil.Console.ConsoleCommandsDatabase.RegisterCommand("enemychildren",
+            "Inspect or toggle experimental hidden enemy child suspension (local process only).",
+            "enemychildren status|on|off", ObserverChildrenCommand);
         observerRuntimeCommandRegistered = true;
     }
 
@@ -620,12 +667,18 @@ public class DynamicEnemyAuthority : NetworkBehaviour
                 if (!observerRuntimeEnabled) enemy.RestoreObserverRuntime();
         }
         int networked = 0, dormant = 0, collisions = 0, busyEffects = 0;
+        int inactiveFallback = 0, inactiveFallbackDormant = 0;
         int entityTicksOff = 0, setupTicksOff = 0, effectTicksOff = 0;
         float oldestServiceAge = 0f;
         foreach (var enemy in enemies)
         {
             if (enemy.netId == 0) continue;
             networked++;
+            if (enemy.IsInactiveServerFallbackOwner())
+            {
+                inactiveFallback++;
+                if (enemy.observerRuntimeDormant) inactiveFallbackDormant++;
+            }
             if (enemy.observerCollisionsSuspended) collisions++;
             if (enemy.dormantEffects != null && !enemy.dormantEffects.CanSuspendNetworkObserverUpdates) busyEffects++;
             if (!enemy.observerRuntimeDormant) continue;
@@ -638,6 +691,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         return $"Enemy observer runtime enabled={observerRuntimeEnabled}; networked={networked}; dormant={dormant}; " +
             $"entityTicksOff={entityTicksOff}; setupTicksOff={setupTicksOff}; effectTicksOff={effectTicksOff}; " +
             $"collisionSuspended={collisions}; cachedBusyEffects={busyEffects}; " +
+            $"inactiveFallback={inactiveFallback}; inactiveFallbackDormant={inactiveFallbackDormant}; " +
             $"queue={observerServiceCount}; servicedLastFrame={observerServiceLastCount}; " +
             $"serviceLastMs={observerServiceLastMs:F2}; oldestServiceAge={oldestServiceAge:F2}s; " +
             $"servicePeakMs={observerServicePeakMs:F2}; maintenanceErrors={observerServiceErrors}. " +
@@ -709,6 +763,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
 
     public void ResetRetainedActorToLocal()
     {
+        RestoreObserverChildren();
         RestoreObserverRuntime();
         RestoreObserverCollisions();
         RestoreHiddenObserverTicks();
@@ -885,8 +940,8 @@ public class DynamicEnemyAuthority : NetworkBehaviour
     {
         if (reference == null || (worldPosition.worldX == 0 && worldPosition.worldZ == 0) ||
             (reference.x == 0 && reference.z == 0) || reference.transform.position.y < -100f ||
-            reference.PartyCurrentLocationState == PositionMultiplayer.PartyLocationState.BuildingInterior ||
-            reference.PartyCurrentLocationState == PositionMultiplayer.PartyLocationState.DungeonInterior)
+            reference.EnemyInterestState == PositionMultiplayer.PartyLocationState.BuildingInterior ||
+            reference.EnemyInterestState == PositionMultiplayer.PartyLocationState.DungeonInterior)
             return false;
         double dx = ((double)worldPosition.worldX - reference.x) * unityPerDF;
         double dz = ((double)worldPosition.worldZ - reference.z) * unityPerDF;
@@ -905,7 +960,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         if (TryAlignRemoteOwnedEnemyCombatFrame())
             return;
 
-        if (IsActualNetworkDungeonEnemyForLocalRules() || IsUnderStreamingTarget())
+        if ((worldPosition != null && worldPosition.IsBuildingSpawn) || IsActualNetworkDungeonEnemyForLocalRules() || IsUnderStreamingTarget())
             return;
 
         Vector3 localPlayerPos;
@@ -1140,7 +1195,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
 
         currentOwner = netIdentity.connectionToClient as NetworkConnectionToClient;
 
-        // Track for destroy logic: is there anyone within destroyDistance (DF→Unity) AND maxYDistance (Unity)?
+        // Retention uses building occupancy, outdoor DF distance or dungeon 3D distance.
         bool anyPlayerWithinDestroy = false;
 
         // Track for deactivate logic: if nobody is within this smaller radius, the
@@ -1182,6 +1237,25 @@ public class DynamicEnemyAuthority : NetworkBehaviour
             if (pos == null)
                 continue;
 
+            bool exteriorEnemy = !worldPosition.isInteriorSpawn && !worldPosition.isDungeonSpawn;
+            if (exteriorEnemy)
+            {
+                // Retention is independent of simulation: nearby indoor players keep
+                // exterior enemies stored, but cannot keep their AI/physics active.
+                if (IsWithinExteriorRetention(pos)) anyPlayerWithinDestroy = true;
+                if (!pos.EnemyInterestLocationKnown ||
+                    pos.EnemyInterestState == PositionMultiplayer.PartyLocationState.BuildingInterior ||
+                    pos.EnemyInterestState == PositionMultiplayer.PartyLocationState.DungeonInterior)
+                    continue;
+            }
+            if (worldPosition.IsBuildingSpawn)
+            {
+                if (!worldPosition.MatchesPlayerContext(pos)) continue;
+                // Occupancy retains the actor. Only a ready connection can wake it.
+                anyPlayerWithinDestroy = true;
+                if (player.connectionToClient == null || !player.connectionToClient.isReady) continue;
+            }
+
             // Convert DF XZ deltas to Unity meters
             float dxU = (pos.x - worldPosition.worldX) * unityPerDF;
             float dzU = (pos.z - worldPosition.worldZ) * unityPerDF;
@@ -1189,11 +1263,16 @@ public class DynamicEnemyAuthority : NetworkBehaviour
 
             float distU = Mathf.Sqrt(dxU * dxU + dzU * dzU + dyU * dyU);
             float absYU = Mathf.Abs(dyU);
+            if (worldPosition.IsBuildingSpawn)
+            {
+                // Every occupant keeps this building alive, regardless of room/floor distance.
+                // Zero here feeds the existing owner preservation/deactivation machinery.
+                distU = 0f;
+                absYU = 0f;
+            }
 
-            // Destroy consideration: within 3D Unity radius AND Y close enough
-            if (HorizontalRetentionDistanceDF > 0f
-                ? IsWithinHorizontalRetention(pos)
-                : distU < destroyDistanceU && absYU < maxYDistance)
+            // Dungeon actors, including quest foes, still require vertical proximity.
+            if (worldPosition.isDungeonSpawn && distU < destroyDistanceU && absYU < maxYDistance)
                 anyPlayerWithinDestroy = true;
 
             // Deactivate consideration: smaller middle range between active authority
@@ -1239,10 +1318,10 @@ public class DynamicEnemyAuthority : NetworkBehaviour
             }
         }
 
-        // Destroy handling: only allow destroy once grace is over AND no-one is within destroyDistanceU/maxYDistance
+        // Vacant, identified buildings start their countdown without an extra spawn grace period.
         if (!anyPlayerWithinDestroy)
         {
-            if (!inGrace) TryStartDestroyCountdown();
+            if (!inGrace || (worldPosition.IsBuildingSpawn && worldPosition.HasBuildingIdentity)) TryStartDestroyCountdown();
         }
         else
         {
@@ -1345,10 +1424,18 @@ public class DynamicEnemyAuthority : NetworkBehaviour
 
     private void RefreshObserverLocalState()
     {
-        bool shouldCull;
+        bool normallyCull;
+        bool localCompanionTest = IsLocalCompanionPresentationTestActor();
         UnityEngine.Profiling.Profiler.BeginSample("EnemyObserver.Relevance");
-        try { shouldCull = NetworkClient.active && ShouldCullForLocalPlayer(); }
+        try { normallyCull = NetworkClient.active && ShouldCullForLocalPlayer(); }
         finally { UnityEngine.Profiling.Profiler.EndSample(); }
+        // Bypass only this local view's culling, with the original decision retained
+        // for diagnostics. SetLocalPerPlayerCulled restores any ignored collisions.
+        bool shouldCull = normallyCull && !localCompanionTest;
+        bool trace = CompanionPresentationTestDiagnostics && NetworkClient.active && persistentOwnerPlayerNetId != 0;
+        bool billboardBefore = trace && visual != null && visual.activeSelf;
+        Renderer billboardRenderer = trace && visual != null ? visual.GetComponent<Renderer>() : null;
+        int rendererBefore = billboardRenderer == null ? -1 : (billboardRenderer.enabled ? 1 : 0);
         UnityEngine.Profiling.Profiler.BeginSample("EnemyObserver.StateRefresh");
         try
         {
@@ -1356,6 +1443,135 @@ public class DynamicEnemyAuthority : NetworkBehaviour
             else RefreshVisualAndAudioState();
         }
         finally { UnityEngine.Profiling.Profiler.EndSample(); }
+        if (trace) TraceCompanionPresentationTest(normallyCull, localCompanionTest, billboardBefore, rendererBefore, billboardRenderer);
+        else if (companionTestTraceOwner != 0) companionTestTraceOwner = 0;
+    }
+
+    // Bounded diagnostics for both the owner and observing client/host. Start a
+    // 60-second trace when either peer changes dungeon context or the owner/follower
+    // jumps between dungeon and exterior heights. No per-frame/per-enemy log spam.
+    private uint companionTestTraceOwner;
+    private bool companionTestLastLocalDungeon, companionTestLastActorDungeon;
+    private bool companionTestLastWouldCull, companionTestLastActualCull, companionTestLastBypass;
+    private string companionTestLastDungeonId;
+    private float companionTestLastOwnerY, companionTestLastActorY;
+    private bool companionTestHadOwnerPose;
+    private float companionTestTraceUntil, companionTestNextTrace;
+
+    private void TraceCompanionPresentationTest(bool normallyCull, bool bypass,
+        bool billboardBefore, int rendererBefore, Renderer billboardRenderer)
+    {
+        GameManager gm = GameManager.Instance;
+        if (gm == null || gm.PlayerEnterExit == null || gm.PlayerObject == null) return;
+        if (worldPosition == null) worldPosition = GetComponent<EnemyWorldPosition>();
+        bool localDungeon = gm.PlayerEnterExit.IsPlayerInsideDungeon;
+        bool actorDungeon = worldPosition != null && worldPosition.isDungeonSpawn;
+        string dungeonId = worldPosition != null ? worldPosition.PresentationDungeonInstanceId : string.Empty;
+        Vector3 pose = transform.position;
+        NetworkIdentity ownerIdentity;
+        bool haveOwnerPose = NetworkClient.spawned.TryGetValue(persistentOwnerPlayerNetId, out ownerIdentity) && ownerIdentity != null;
+        Vector3 ownerPose = haveOwnerPose ? ownerIdentity.transform.position : Vector3.zero;
+        bool first = companionTestTraceOwner != persistentOwnerPlayerNetId;
+        bool transition = !first && (localDungeon != companionTestLastLocalDungeon ||
+            actorDungeon != companionTestLastActorDungeon || dungeonId != companionTestLastDungeonId ||
+            Mathf.Abs(pose.y - companionTestLastActorY) > 100f ||
+            (haveOwnerPose && companionTestHadOwnerPose && Mathf.Abs(ownerPose.y - companionTestLastOwnerY) > 100f));
+        bool stateChanged = first || normallyCull != companionTestLastWouldCull ||
+            localPerPlayerCulled != companionTestLastActualCull || bypass != companionTestLastBypass;
+        companionTestTraceOwner = persistentOwnerPlayerNetId;
+        companionTestLastLocalDungeon = localDungeon;
+        companionTestLastActorDungeon = actorDungeon;
+        companionTestLastDungeonId = dungeonId;
+        companionTestLastOwnerY = ownerPose.y;
+        companionTestLastActorY = pose.y;
+        companionTestHadOwnerPose = haveOwnerPose;
+        companionTestLastWouldCull = normallyCull;
+        companionTestLastActualCull = localPerPlayerCulled;
+        companionTestLastBypass = bypass;
+
+        float now = Time.unscaledTime;
+        if (first) companionTestTraceUntil = 0f;
+        if (transition) companionTestTraceUntil = now + 60f;
+        if (!first && !transition && !stateChanged &&
+            (now >= companionTestTraceUntil || now < companionTestNextTrace)) return;
+        companionTestNextTrace = now + 1f;
+
+        EnemyMotor motor = presentationMotor != null ? presentationMotor : GetComponent<EnemyMotor>();
+        EnemySenses senses = GetComponent<EnemySenses>();
+        EnemyAttack attack = GetComponent<EnemyAttack>();
+        CharacterController controller = GetComponent<CharacterController>();
+        NetworkTransform networkTransform = GetComponent<NetworkTransform>();
+        Vector3 playerPose = gm.PlayerObject.transform.position;
+        string ownerPoseText = haveOwnerPose ? ownerPose.ToString("F2") : "unknown";
+        string worldText = worldPosition != null ? $"{worldPosition.worldX}/{worldPosition.worldZ}" : "unknown";
+        string localDungeonId = localDungeon && gm.PlayerEnterExit.Dungeon != null
+            ? gm.PlayerEnterExit.Dungeon.DungeonInstanceId : string.Empty;
+        Debug.Log($"[MPCompanionPresentationTest] net={netId} owner={persistentOwnerPlayerNetId} " +
+            $"server={isServer} authority={hasAuthority} bypass={bypass} t={now:F2} transition={transition} " +
+            $"localDungeon={localDungeon} localDungeonId='{localDungeonId}' actorDungeon={actorDungeon} actorDungeonId='{dungeonId}' " +
+            $"pose={pose.ToString("F2")} player={playerPose.ToString("F2")} ownerPose={ownerPoseText} df={worldText} " +
+            $"wouldCull={normallyCull} culled={localPerPlayerCulled} deactivated={authorityDeactivated} dormant={observerRuntimeDormant} " +
+            $"presentationSuspended={IsLocalPresentationSuspended} parent='{(transform.parent != null ? transform.parent.name : "<root>")}' " +
+            $"billboardBefore={billboardBefore} billboardAfter={(visual != null && visual.activeInHierarchy)} " +
+            $"rendererBefore={rendererBefore} rendererAfter={(billboardRenderer == null ? -1 : (billboardRenderer.enabled ? 1 : 0))} " +
+            $"motor={(motor != null && motor.enabled)} senses={(senses != null && senses.enabled)} attack={(attack != null && attack.enabled)} " +
+            $"controller={(controller != null && controller.enabled)} netTransform={(networkTransform != null && networkTransform.enabled)}", this);
+
+        // Only sample the locally owned companion's AI: observations of remote
+        // replicas are intentionally not authoritative AI state. Do not invoke
+        // any mod delegates or change movement, targets, collision, or authority.
+        if (bypass)
+            TraceCompanionMovementTest(gm, motor, senses, controller, now);
+    }
+
+    private void TraceCompanionMovementTest(GameManager gm, EnemyMotor motor,
+        EnemySenses senses, CharacterController controller, float now)
+    {
+        DaggerfallEntityBehaviour playerTarget = senses != null ? senses.PlayerTarget : null;
+        DaggerfallEntityBehaviour combatTarget = senses != null ? senses.Target : null;
+        Debug.Log($"[MPCompanionMovementTest] net={netId} owner={persistentOwnerPlayerNetId} " +
+            $"server={isServer} authority={hasAuthority} t={now:F2} inside={gm.PlayerEnterExit.IsPlayerInsideDungeon} " +
+            $"timeScale={Time.timeScale:F2} disableAI={gm.DisableAI} active={gameObject.activeInHierarchy} " +
+            $"simulateMotor={(motor != null && motor.ShouldSimulateMotor())} canAct={(motor != null && motor.CanAct)} " +
+            $"hostile={(motor != null && motor.IsHostile)} obstacle={(motor != null && motor.ObstacleDetected)} " +
+            $"bashing={(motor != null && motor.Bashing)} falls={(motor != null && motor.Falls)} " +
+            $"giveUp={(motor != null ? motor.GiveUpTimer : -1)} " +
+            $"controllerGrounded={(controller != null && controller.isGrounded)} " +
+            $"controllerVelocity={(controller != null ? controller.velocity.ToString("F2") : "none")} " +
+            $"collisionFlags={(controller != null ? controller.collisionFlags.ToString() : "none")} " +
+            $"playerTarget='{DescribeCompanionTarget(playerTarget)}' target='{DescribeCompanionTarget(combatTarget)}' " +
+            $"targetNetId={(senses != null ? senses.targetNetId : 0U)} " +
+            $"distPlayer={(senses != null ? senses.DistanceToPlayer : -1f):F2} " +
+            $"distTarget={(senses != null ? senses.DistanceToTarget : -1f):F2} " +
+            $"detected={(senses != null && senses.DetectedTarget)} sight={(senses != null && senses.TargetInSight)} " +
+            $"earshot={(senses != null && senses.TargetInEarshot)} classic={(senses != null && senses.WouldBeSpawnedInClassic)} " +
+            $"lastKnown={(senses != null ? senses.LastKnownTargetPos.ToString("F2") : "none")} " +
+            $"predicted={(senses != null ? senses.PredictedTargetPos.ToString("F2") : "none")} " +
+            $"actionHandler='{DescribeCompanionHandler(motor != null ? motor.TakeActionHandler : null)}' " +
+            $"seeHandler='{DescribeCompanionHandler(senses != null ? senses.CanSeeTargetHandler : null)}' " +
+            $"hearHandler='{DescribeCompanionHandler(senses != null ? senses.CanHearTargetHandler : null)}' " +
+            $"detectHandler='{DescribeCompanionHandler(senses != null ? senses.CanDetectOtherwiseHandler : null)}'", this);
+    }
+
+    private static string DescribeCompanionTarget(DaggerfallEntityBehaviour target)
+    {
+        if (target == null) return "none";
+        NetworkIdentity identity = target.GetComponentInParent<NetworkIdentity>();
+        return $"{target.name}/net:{(identity != null ? identity.netId.ToString() : "none")}/pos:{target.transform.position.ToString("F2")}";
+    }
+
+    private static string DescribeCompanionHandler(System.Delegate handler)
+    {
+        if (handler == null) return "none";
+        System.Delegate[] handlers = handler.GetInvocationList();
+        string result = string.Empty;
+        foreach (System.Delegate entry in handlers)
+        {
+            System.Reflection.MethodInfo method = entry.Method;
+            if (result.Length != 0) result += "+";
+            result += (method.DeclaringType != null ? method.DeclaringType.FullName : "unknown") + "." + method.Name;
+        }
+        return result;
     }
 
     private bool ShouldCullForLocalPlayer()
@@ -1363,6 +1579,8 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         // This is a purely local visibility/ghost test. It does NOT decide authority,
         // it does NOT disable the enemy object, and it does NOT stop the enemy from
         // attacking another player who is actually near it.
+        if (worldPosition == null) worldPosition = GetComponent<EnemyWorldPosition>();
+        if (worldPosition != null && !worldPosition.MatchesLocalContext()) return true;
         if (Time.time - spawnTime < LocalPerPlayerCullSpawnGrace)
             return false;
 
@@ -1387,19 +1605,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
             return dungeonId != localDungeon.DungeonInstanceId;
         }
         if (worldPosition.isDungeonSpawn) return false;
-        if (worldPosition.isInteriorSpawn)
-        {
-            if (worldPosition.PresentationLocationState != PositionMultiplayer.PartyLocationState.BuildingInterior ||
-                worldPosition.PresentationBuildingKey == 0) return false;
-            if (!enterExit.IsPlayerInsideBuilding || enterExit.IsPlayerInsideDungeon) return true;
-            var localPlayer = PlayerMultiplayer.GetLocalPlayer();
-            var localPosition = localPlayer != null ? localPlayer.GetComponent<PositionMultiplayer>() : null;
-            if (localPosition == null || localPosition.PartyCurrentLocationState != PositionMultiplayer.PartyLocationState.BuildingInterior ||
-                localPosition.PartyBuildingKey == 0) return false;
-            return worldPosition.PresentationBuildingKey != localPosition.PartyBuildingKey ||
-                worldPosition.PresentationRegionName != localPosition.PartyRegionName ||
-                worldPosition.PresentationLocationName != localPosition.PartyLocationName;
-        }
+        if (worldPosition.IsBuildingSpawn) return false; // Already matched above.
         if (enterExit.IsPlayerInsideDungeon || enterExit.IsPlayerInsideBuilding) return true;
 
         // Exterior enemies need DF X/Z. This fixes the case where
@@ -1448,16 +1654,135 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         RefreshLocalCollisionState();
     }
 
+    // Experimental extra presentation-child suspension. Root scripts are not affected.
+    // Opt-in: arbitrary mod OnEnable/OnDisable/coroutine semantics cannot be guaranteed.
+    private static bool observerChildrenEnabled = true;
+    private readonly System.Collections.Generic.List<GameObject> observerSleepingChildren =
+        new System.Collections.Generic.List<GameObject>();
+    private bool observerChildrenSleeping;
+    private bool observerChildrenDirty = true;
+
+    private static string ObserverChildrenCommand(params string[] args)
+    {
+        string action = args.Length == 0 ? "status" : args[0].ToLowerInvariant();
+        if (action != "status" && action != "on" && action != "off")
+            return "Usage: enemychildren status|on|off";
+        if (action != "status") observerChildrenEnabled = action == "on";
+        int enemies = 0, children = 0;
+        int barsActive = 0, barsSuspended = 0, barsProtected = 0, barsWaiting = 0;
+        foreach (var enemy in FindObjectsOfType<DynamicEnemyAuthority>())
+        {
+            if (action == "off") enemy.RestoreObserverChildren();
+            if (enemy.netId == 0) continue;
+            // Diagnostic scan only, never performed from the per-frame update.
+            for (int i = 0; i < enemy.transform.childCount; i++)
+            {
+                GameObject bar = enemy.transform.GetChild(i).gameObject;
+                if (!bar.name.StartsWith("NPCHealthIndicator", System.StringComparison.OrdinalIgnoreCase)) continue;
+                if (enemy.observerSleepingChildren.Contains(bar) && !bar.activeSelf) barsSuspended++;
+                if (!enemy.IsLocalPresentationSuspended || !bar.activeSelf) continue;
+                barsActive++;
+                if (enemy.ProtectedObserverChild(bar)) barsProtected++;
+                else if (!enemy.observerChildrenSleeping) barsWaiting++;
+            }
+            int count = enemy.observerSleepingChildren.Count;
+            if (count > 0) { enemies++; children += count; }
+        }
+        return $"Enemy child suspension enabled={observerChildrenEnabled}; enemiesWithSleepingChildren={enemies}; sleepingChildren={children}. " +
+            $"hiddenBarsActive={barsActive}, barsSuspended={barsSuspended}, protectedActive={barsProtected}, awaitingSuspension={barsWaiting}. " +
+            "Local only. Run status again after relevance checks.";
+    }
+
+    private void OnTransformChildrenChanged()
+    {
+        observerChildrenDirty = true;
+    }
+
+    private void RestoreObserverChildren()
+    {
+        if (!observerChildrenSleeping && observerSleepingChildren.Count == 0) return;
+        observerChildrenSleeping = false;
+        observerChildrenDirty = true;
+        for (int i = observerSleepingChildren.Count - 1; i >= 0; i--)
+        {
+            GameObject child = observerSleepingChildren[i];
+            observerSleepingChildren.RemoveAt(i);
+            // A reparented object belongs to its new owner; do not activate it here.
+            if (child != null && child.transform.parent == transform)
+                child.SetActive(true);
+        }
+    }
+
+    private bool ProtectedObserverChild(GameObject child)
+    {
+        return child == visual || child.GetComponentInChildren<NetworkIdentity>(true) != null ||
+                child.GetComponentInChildren<NetworkBehaviour>(true) != null ||
+                child.GetComponentInChildren<QuestResourceBehaviour>(true) != null ||
+                child.GetComponentInChildren<DaggerfallEntityBehaviour>(true) != null ||
+                child.GetComponentInChildren<DaggerfallMobileUnit>(true) != null ||
+                child.GetComponentInChildren<Collider>(true) != null ||
+                child.GetComponentInChildren<Rigidbody>(true) != null;
+    }
+
+    private void RefreshObserverChildren(bool visible, bool simulator)
+    {
+        bool suspend = observerChildrenEnabled && isActiveAndEnabled && retainedRuntimeStarted && netId != 0 &&
+            (NetworkServer.active || NetworkClient.active) && !visible && !simulator &&
+            ShouldSuspendHiddenNativeWork() && !HasLocalOwnershipClaim && persistentOwnerPlayerNetId == 0 &&
+            observerPhysicsSettleDepth == 0 && Time.time - spawnTime >= LocalPerPlayerCullSpawnGrace;
+        if (!suspend)
+        {
+            RestoreObserverChildren();
+            return;
+        }
+        if (observerChildrenSleeping && !observerChildrenDirty)
+        {
+            // SetActive(true) does not change the hierarchy. Check only recorded
+            // children during existing observer maintenance, never every frame.
+            for (int i = 0; i < observerSleepingChildren.Count; i++)
+            {
+                var recorded = observerSleepingChildren[i];
+                if (recorded == null || recorded.activeSelf) { observerChildrenDirty = true; break; }
+            }
+            if (!observerChildrenDirty) return;
+        }
+        observerChildrenSleeping = true;
+        observerChildrenDirty = false;
+        // Scan only on the sleeping transition or a changed direct hierarchy.
+        for (int i = observerSleepingChildren.Count - 1; i >= 0; i--)
+        {
+            GameObject child = observerSleepingChildren[i];
+            if (child == null || child.transform.parent != transform || child.activeSelf)
+                observerSleepingChildren.RemoveAt(i);
+        }
+        // Snapshot because a mod's OnDisable can change the hierarchy.
+        var candidates = new System.Collections.Generic.List<GameObject>(transform.childCount);
+        for (int i = 0; i < transform.childCount; i++) candidates.Add(transform.GetChild(i).gameObject);
+        foreach (GameObject child in candidates)
+        {
+            if (child == null || child.transform.parent != transform || !child.activeSelf || child == visual) continue;
+            if (ProtectedObserverChild(child))
+                continue;
+            observerSleepingChildren.Add(child);
+            child.SetActive(false);
+        }
+    }
+
     private void RefreshVisualAndAudioState()
     {
         bool visible = !IsLocalPresentationSuspended;
         if (presentationMotor == null) presentationMotor = GetComponent<EnemyMotor>();
         bool simulator = presentationMotor != null && presentationMotor.ShouldSimulateCombat();
+        RefreshObserverChildren(visible, simulator);
         // Restore physics before re-enabling a local simulator's native ticks.
         RefreshObserverCollisions();
         RefreshObserverRuntime(visible);
         RefreshHiddenObserverTicks(visible);
-        if (presentationStateApplied && lastPresentationVisible == visible && lastPresentationSimulator == simulator)
+        // The September path reapplied renderer/billboard states on each refresh.
+        // For the local companion only, test that behaviour again; LSO can alter
+        // the actual presentation independently of our cached visibility flags.
+        bool reapplyLocalCompanion = visible && IsLocalCompanionPresentationTestActor();
+        if (!reapplyLocalCompanion && presentationStateApplied && lastPresentationVisible == visible && lastPresentationSimulator == simulator)
             return;
         bool visibilityChanged = !presentationStateApplied || lastPresentationVisible != visible;
         presentationStateApplied = true;
@@ -1597,6 +1922,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         var authority = identity.GetComponent<DynamicEnemyAuthority>();
         if (authority != null)
         {
+            authority.RestoreObserverChildren();
             authority.WakeObserverRuntime();
             authority.RestoreObserverCollisions();
         }
@@ -1606,10 +1932,12 @@ public class DynamicEnemyAuthority : NetworkBehaviour
     {
         bool suspend = isActiveAndEnabled && retainedRuntimeStarted && netId != 0 &&
             (NetworkServer.active || NetworkClient.active) && IsLocalPresentationSuspended &&
-            Time.time - spawnTime >= LocalPerPlayerCullSpawnGrace &&
+            (Time.time - spawnTime >= LocalPerPlayerCullSpawnGrace ||
+             (NetworkClient.active && worldPosition != null && !worldPosition.isDungeonSpawn &&
+              !worldPosition.MatchesLocalContext())) &&
             observerPhysicsSettleDepth == 0 && presentationMotor != null &&
             presentationMotor.GetType() == typeof(EnemyMotor) &&
-            !presentationMotor.ShouldSimulateMotor();
+            ShouldSuspendHiddenNativeWork();
         if (!suspend)
         {
             RestoreObserverCollisions();
@@ -1818,7 +2146,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
     IEnumerator WarmupPosePump(float duration, float step)
     {
         float t = 0f;
-        while (t < duration)
+        while (t < duration && NetworkClient.active && hasAuthority)
         {
             CmdWarmupPose(transform.position, transform.rotation);
 
@@ -1872,6 +2200,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
     public override void OnStartAuthority()
     {
         base.OnStartAuthority();
+        RestoreObserverChildren();
         WakeObserverRuntime();
         RestoreObserverCollisions();
         RefreshVisualAndAudioState();
@@ -1901,6 +2230,8 @@ public class DynamicEnemyAuthority : NetworkBehaviour
     public override void OnStopAuthority()
     {
         base.OnStopAuthority();
+        if (warmupPumpCo != null) StopCoroutine(warmupPumpCo);
+        warmupPumpCo = null;
         RefreshVisualAndAudioState();
         ResetNetworkTransformBuffers();
     }
@@ -1979,16 +2310,18 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         destroyCoroutine = null;
     }
 
-    // NOTE: This keeps your original predicate: returns TRUE if any player is in range (DF + Y).
-    // Caller uses !IsAnyPlayerStillOutOfRange() to decide destroy. Leaving as-is to avoid changing behavior.
-    bool IsWithinHorizontalRetention(PositionMultiplayer player)
+    // Both radii below are in DF world units; do not compare them to Unity metres.
+    bool IsWithinExteriorRetention(PositionMultiplayer player)
     {
-        // Never wrap by terrain size: different peers can share Unity coordinates
-        // while being kilometres apart in the Daggerfall world.
-        double dx = (double)worldPosition.worldX - player.x;
-        double dz = (double)worldPosition.worldZ - player.z;
-        double radius = HorizontalRetentionDistanceDF;
-        return dx * dx + dz * dz <= radius * radius;
+        if (player == null || !player.EnemyInterestLocationKnown) return false;
+        bool door = player.EnemyInterestState == PositionMultiplayer.PartyLocationState.BuildingInterior &&
+            player.EnemyInterestBuildingAnchorValid;
+        double dx = (double)worldPosition.worldX - (door ? player.EnemyInterestBuildingAnchorX : player.x);
+        double dz = (double)worldPosition.worldZ - (door ? player.EnemyInterestBuildingAnchorZ : player.z);
+        double squared = dx * dx + dz * dz;
+        if (HorizontalRetentionDistanceDF > 0f)
+            return squared <= (double)HorizontalRetentionDistanceDF * HorizontalRetentionDistanceDF;
+        return destroyDistance > 0f && squared < (double)destroyDistance * destroyDistance;
     }
 
     bool IsAnyPlayerStillOutOfRange()
@@ -2004,6 +2337,15 @@ public class DynamicEnemyAuthority : NetworkBehaviour
             if (pos == null)
                 continue;
 
+            if (!worldPosition.isInteriorSpawn && !worldPosition.isDungeonSpawn)
+            {
+                // Use the same horizontal policy when the cleanup timer expires.
+                if (IsWithinExteriorRetention(pos)) return true;
+                continue;
+            }
+            if (worldPosition.IsBuildingSpawn && !worldPosition.MatchesPlayerContext(pos)) continue;
+            if (worldPosition.IsBuildingSpawn) return true;
+
             float daggerfallDistance = Vector2.Distance(
                 new Vector2(worldPosition.worldX, worldPosition.worldZ),
                 new Vector2(pos.x, pos.z)
@@ -2011,9 +2353,7 @@ public class DynamicEnemyAuthority : NetworkBehaviour
 
             float yDistance = Mathf.Abs(transform.position.y - player.transform.position.y);
 
-            if (HorizontalRetentionDistanceDF > 0f
-                ? IsWithinHorizontalRetention(pos)
-                : daggerfallDistance < destroyDistance && yDistance < maxYDistance)
+            if (daggerfallDistance < destroyDistance && yDistance < maxYDistance)
                 return true;
         }
 
@@ -2171,8 +2511,11 @@ public class DynamicEnemyAuthority : NetworkBehaviour
 
         if (rbHad)
         {
-            rb.isKinematic = rbWasKinematic;
-            rb.useGravity = rbHadGravity;
+            // A building may have emptied while the spawn marker was settling.
+            bool frozenBuilding = authorityDeactivated && worldPosition != null && worldPosition.IsBuildingSpawn;
+            rb.isKinematic = frozenBuilding || rbWasKinematic;
+            rb.useGravity = !frozenBuilding && rbHadGravity;
+            if (isServer && worldPosition != null && worldPosition.IsBuildingSpawn) ApplyAuthorityMotionGate();
         }
         if (cc && ccWasEnabled) cc.enabled = true;
         if (settleMotor != null)
@@ -2184,6 +2527,10 @@ public class DynamicEnemyAuthority : NetworkBehaviour
 
     private Vector3 ComputeSettledCreateFoePosition(Vector3 intended, CharacterController cc)
     {
+        // Never ground an indoor marker against another building or a headless server's terrain.
+        var markerWorld = worldPosition != null ? worldPosition : GetComponent<EnemyWorldPosition>();
+        if (markerWorld != null && markerWorld.IsBuildingSpawn &&
+            (!NetworkClient.active || !markerWorld.MatchesLocalContext())) return intended;
         float ccRadius = (cc != null) ? cc.radius : 0.4f;
         float ccHeight = (cc != null) ? cc.height : 1.8f;
         float ccCenterY = (cc != null) ? cc.center.y : (ccHeight * 0.5f);
@@ -2305,14 +2652,15 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         // Multi-frame settle: keep the intended XZ and choose the floor closest to intended Y.
         for (int settleFrame = 0; settleFrame < 20; settleFrame++)
         {
+            if (!hasAuthority || !NetworkClient.active) break;
             transform.position = ComputeSettledCreateFoePosition(intended, cc);
             yield return null;
         }
 
-        // Kick the reliable warmup pump AFTER we have settled onto the correct floor.
+        // The requesting player may have left during the 20-frame settle.
         ResetNetworkTransformBuffers();
-        CmdSnapTo(transform.position, transform.rotation);
-        if (WARMUP_DURATION > 0f)
+        if (NetworkClient.active && hasAuthority) CmdSnapTo(transform.position, transform.rotation);
+        if (NetworkClient.active && hasAuthority && WARMUP_DURATION > 0f)
         {
             if (warmupPumpCo != null) StopCoroutine(warmupPumpCo);
             warmupPumpCo = StartCoroutine(WarmupPosePump(WARMUP_DURATION, PUMP_STEP));
@@ -2321,8 +2669,11 @@ public class DynamicEnemyAuthority : NetworkBehaviour
         // Restore components
         if (rbHad)
         {
-            rb.isKinematic = rbWasKinematic;
-            rb.useGravity = rbHadGravity;
+            // A building may have emptied while the spawn marker was settling.
+            bool frozenBuilding = authorityDeactivated && worldPosition != null && worldPosition.IsBuildingSpawn;
+            rb.isKinematic = frozenBuilding || rbWasKinematic;
+            rb.useGravity = !frozenBuilding && rbHadGravity;
+            if (isServer && worldPosition != null && worldPosition.IsBuildingSpawn) ApplyAuthorityMotionGate();
         }
         if (cc && ccWasEnabled) cc.enabled = true;
         if (settleMotor != null)
@@ -2441,8 +2792,11 @@ public class DynamicEnemyAuthority : NetworkBehaviour
 
         if (rbHad)
         {
-            rb.isKinematic = rbWasKinematic;
-            rb.useGravity = rbHadGravity;
+            // A building may have emptied while the spawn marker was settling.
+            bool frozenBuilding = authorityDeactivated && worldPosition != null && worldPosition.IsBuildingSpawn;
+            rb.isKinematic = frozenBuilding || rbWasKinematic;
+            rb.useGravity = !frozenBuilding && rbHadGravity;
+            if (isServer && worldPosition != null && worldPosition.IsBuildingSpawn) ApplyAuthorityMotionGate();
         }
         if (cc && ccWasEnabled) cc.enabled = true;
         if (settleMotor != null)

@@ -1349,6 +1349,8 @@ namespace DaggerfallWorkshop.Game
             if (validRumor != null && validRumor.listRumorVariants != null)
             {
                 TextFile.Token[] tokens = validRumor.listRumorVariants[0];
+                // Macro expansion mutates tokens in place. Keep shared rumor records stable.
+                if (global::WorldStateCatcher.IsSharedSimulationActive) tokens = (TextFile.Token[])tokens.Clone();
                 int regionID = -1;
                 FactionFile.FactionData factionData;
 
@@ -1387,6 +1389,8 @@ namespace DaggerfallWorkshop.Game
                     if (entry.listRumorVariants != null)
                     {
                         TextFile.Token[] tokens = entry.listRumorVariants[0];
+                        // Macro expansion mutates tokens in place. Keep shared rumor records stable.
+                        if (global::WorldStateCatcher.IsSharedSimulationActive) tokens = (TextFile.Token[])tokens.Clone();
                         int regionID = -1;
                         FactionFile.FactionData factionData;
 
@@ -2717,6 +2721,30 @@ namespace DaggerfallWorkshop.Game
             }
         }
 
+        // MP world simulation uses only common rumors. Never replace quest dialogue,
+        // NPC work state, quest progress, or any of the other conversation save data.
+        public List<RumorMillEntry> GetCommonWorldRumors()
+        {
+            return listRumorMill == null ? new List<RumorMillEntry>() :
+                listRumorMill.FindAll(x => x != null && x.rumorType == RumorType.CommonRumor);
+        }
+
+        public void ReplaceCommonWorldRumors(List<RumorMillEntry> common)
+        {
+            if (listRumorMill == null) listRumorMill = new List<RumorMillEntry>();
+            listRumorMill.RemoveAll(x => x != null && x.rumorType == RumorType.CommonRumor);
+            if (common != null)
+                listRumorMill.AddRange(common.FindAll(x => x != null && x.rumorType == RumorType.CommonRumor));
+        }
+
+        public void RefreshLocalQuestRumors()
+        {
+            if (listRumorMill == null) return;
+            uint nowClassic = DaggerfallUnity.Instance.WorldTime.Now.ToClassicDaggerfallTime();
+            listRumorMill.RemoveAll(x => x != null && x.rumorType != RumorType.CommonRumor &&
+                x.timeLimit < nowClassic);
+        }
+
         public void RefreshRumorMill()
         {
             if (listRumorMill == null)
@@ -3725,3 +3753,4 @@ namespace DaggerfallWorkshop.Game
         #endregion
     }
 }
+

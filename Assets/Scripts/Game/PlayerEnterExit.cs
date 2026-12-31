@@ -35,11 +35,6 @@ namespace DaggerfallWorkshop.Game
     {
         const HideFlags defaultHideFlags = HideFlags.None;
 
-        // In multiplayer we keep building interiors vertically separated from the exterior
-        // world while still using the normal non-networked/SP interior layout path.
-        const float multiplayerInteriorYOffset = -250f;
-        bool currentInteriorUsesMultiplayerYOffset = false;
-
         // Keep the locally visited network dungeon below the normal Dungeon
         // parent. Restore independent roots before disabling that parent so the
         // host can keep simulating dungeons occupied by other players.
@@ -49,8 +44,7 @@ namespace DaggerfallWorkshop.Game
         int multiplayerDungeonContextOriginalSibling = -1;
 
         // Some interior-related mods can perform delayed placement after OnTransitionInterior.
-        // MP building interiors are shifted far below exterior Y, so a placement search that uses
-        // exterior-height coordinates can incorrectly choose an upper floor. Briefly protect a
+        // Protect a validated landing against a delayed mod snap. Keep the
         // positively validated entry landing, but relinquish that protection as soon as the player
         // materially moves away from the entrance. This keeps the guard transition-specific and
         // prevents normal interior traversal such as stairs or ladders from being treated as a bad snap.
@@ -60,12 +54,6 @@ namespace DaggerfallWorkshop.Game
         const float multiplayerInteriorLandingGuardMaxEntryHorizontalDistance = 0.75f;
         const float multiplayerInteriorLandingGuardMaxEntryVerticalDistance = 0.75f;
         Coroutine multiplayerInteriorLandingGuardCoroutine = null;
-
-        // Set during load of a save made inside an MP-offset local building interior.
-        // This allows the same non-networked interior to be reconstructed at its saved
-        // temporary Y offset even when loading that save later in SP.
-        bool pendingRecoveredMultiplayerInteriorSave = false;
-        float pendingRecoveredMultiplayerInteriorYOffset = multiplayerInteriorYOffset;
 
         UnderwaterFog underwaterFog;
         DaggerfallUnity dfUnity;
@@ -88,7 +76,6 @@ namespace DaggerfallWorkshop.Game
         bool lastNetworkActiveState = false;
         bool emergencyDungeonExitInProgress = false;
         bool emergencyBuildingExitInProgress = false;
-        bool interiorNetworkOffsetConversionInProgress = false;
         bool buildingQuestFoeReplayInProgress = false;
         const float BuildingQuestFoeReplayTimeout = 20f;
 
@@ -447,11 +434,10 @@ namespace DaggerfallWorkshop.Game
             try
             {
                 // Reuse the exact door selection and outward offset used by
-                // BuildingTransitionExteriorLogic(). MP interiors are shifted down in Y,
-                // so first convert the interior player position back to exterior height.
+                // BuildingTransitionExteriorLogic(). Interiors share the exterior height.
                 StaticDoor closestDoor;
                 Vector3 exteriorDoorSearchPosition =
-                    GetExteriorDoorSearchPositionFromInteriorPosition(transform.position);
+                    transform.position;
                 Vector3 closestDoorPos = DaggerfallStaticDoors.FindClosestDoor(
                     exteriorDoorSearchPosition,
                     ExteriorDoors,
@@ -1761,141 +1747,6 @@ namespace DaggerfallWorkshop.Game
         }
 
 
-        private bool ShouldOffsetBuildingInteriorForMultiplayer()
-        {
-            return NetworkServer.active || NetworkClient.active || pendingRecoveredMultiplayerInteriorSave;
-        }
-
-        private float GetActiveInteriorYOffset()
-        {
-            return pendingRecoveredMultiplayerInteriorSave ? pendingRecoveredMultiplayerInteriorYOffset : multiplayerInteriorYOffset;
-        }
-
-        private Vector3 GetMultiplayerInteriorYOffsetVector(bool useOffset)
-        {
-            return useOffset ? new Vector3(0f, GetActiveInteriorYOffset(), 0f) : Vector3.zero;
-        }
-
-        private Vector3 GetInteriorDoorSearchPositionFromExteriorDoor(StaticDoor door, bool useOffset)
-        {
-            Vector3 checkPosition = DaggerfallStaticDoors.GetDoorPosition(door);
-            if (useOffset)
-                checkPosition.y += GetActiveInteriorYOffset();
-
-            return checkPosition;
-        }
-
-        private Vector3 GetExteriorDoorSearchPositionFromInteriorPosition(Vector3 interiorPosition)
-        {
-            Vector3 searchPosition = interiorPosition;
-            if (currentInteriorUsesMultiplayerYOffset)
-                searchPosition.y -= GetActiveInteriorYOffset();
-
-            return searchPosition;
-        }
-
-        /// <summary>
-        /// Tries to reconstruct the normal SP root position of the current building interior
-        /// from its own exterior door data. This is only a sanity/fallback check; the explicit
-        /// currentInteriorUsesMultiplayerYOffset flag remains the primary authority.
-        /// </summary>
-        private bool TryGetCurrentBuildingInteriorSingleplayerRoot(out Vector3 rootPosition)
-        {
-            rootPosition = Vector3.zero;
-            if (interior == null)
-                return false;
-
-            StaticDoor referenceDoor = interior.EntryDoor;
-            if (exteriorDoors != null && exteriorDoors.Count > 0)
-                referenceDoor = exteriorDoors[0];
-
-            Vector3 matrixOffset = (Vector3)referenceDoor.buildingMatrix.GetColumn(3);
-            rootPosition = referenceDoor.ownerPosition + matrixOffset;
-
-            return !float.IsNaN(rootPosition.y) && !float.IsInfinity(rootPosition.y);
-        }
-
-        /// <summary>
-        /// Determines whether the already-created local interior is at the MP offset. Never
-        /// classifies from absolute world Y, because exterior terrain height varies widely.
-        /// </summary>
-        private bool IsCurrentBuildingInteriorAlreadyMultiplayerOffset()
-        {
-            if (currentInteriorUsesMultiplayerYOffset)
-                return true;
-
-            Vector3 singleplayerRoot;
-            if (!TryGetCurrentBuildingInteriorSingleplayerRoot(out singleplayerRoot) || interior == null)
-                return false;
-
-            float currentY = interior.transform.position.y;
-            float singleplayerError = Mathf.Abs(currentY - singleplayerRoot.y);
-            float multiplayerError = Mathf.Abs(currentY - (singleplayerRoot.y + multiplayerInteriorYOffset));
-
-            // Exact/near-exact match handles normal interiors. The relative comparison also
-            // tolerates a small world-compensation or floating-point discrepancy.
-            return multiplayerError <= 1f || multiplayerError + 25f < singleplayerError;
-        }
-
-        /// <summary>
-        /// Moves active, detached local save objects that do not inherit the interior root
-        /// transform. Normal imported enemies/loot beneath the interior move with the root.
-        /// </summary>
-        private int ShiftDetachedActiveInteriorSaveObjects(Vector3 delta)
-        {
-            if (interior == null)
-                return 0;
-
-            int moved = 0;
-            HashSet<Transform> shifted = new HashSet<Transform>();
-
-            SerializableEnemy[] enemies = FindObjectsOfType<SerializableEnemy>();
-            for (int i = 0; i < enemies.Length; i++)
-            {
-                SerializableEnemy enemy = enemies[i];
-                if (enemy == null || !enemy.gameObject.activeInHierarchy)
-                    continue;
-
-                Transform target = enemy.transform;
-                if (target == null || target.IsChildOf(interior.transform))
-                    continue;
-
-                NetworkIdentity identity = target.GetComponent<NetworkIdentity>();
-                if (identity != null && identity.netId != 0)
-                    continue;
-
-                if (shifted.Add(target))
-                {
-                    target.position += delta;
-                    moved++;
-                }
-            }
-
-            SerializableLootContainer[] lootContainers = FindObjectsOfType<SerializableLootContainer>();
-            for (int i = 0; i < lootContainers.Length; i++)
-            {
-                SerializableLootContainer loot = lootContainers[i];
-                if (loot == null || !loot.gameObject.activeInHierarchy)
-                    continue;
-
-                Transform target = loot.transform;
-                if (target == null || target.IsChildOf(interior.transform))
-                    continue;
-
-                NetworkIdentity identity = target.GetComponent<NetworkIdentity>();
-                if (identity != null && identity.netId != 0)
-                    continue;
-
-                if (shifted.Add(target))
-                {
-                    target.position += delta;
-                    moved++;
-                }
-            }
-
-            return moved;
-        }
-
         /// <summary>
         /// Starts the same quest-foe injection pass used by normal building entry after
         /// multiplayer startup has removed the old local/SP enemy. The delay is required
@@ -1997,71 +1848,6 @@ namespace DaggerfallWorkshop.Game
             finally
             {
                 buildingQuestFoeReplayInProgress = false;
-            }
-        }
-
-
-        /// <summary>
-        /// Converts an already-live local/SP-height building interior in-place when networking
-        /// starts. The interior is still local/non-networked; only its vertical placement changes.
-        /// </summary>
-        private bool EnsureCurrentBuildingInteriorUsesMultiplayerOffset(string reason)
-        {
-            if (!IsPlayerInsideBuilding || interior == null)
-                return false;
-
-            if (IsCurrentBuildingInteriorAlreadyMultiplayerOffset())
-            {
-                currentInteriorUsesMultiplayerYOffset = true;
-                Debug.Log($"[InteriorNetworkSafety] Kept existing MP-offset interior on network start. reason={reason} interior={interior.name} interiorY={interior.transform.position.y}");
-                return true;
-            }
-
-            if (interiorNetworkOffsetConversionInProgress)
-                return true;
-
-            interiorNetworkOffsetConversionInProgress = true;
-            try
-            {
-                Vector3 oldInteriorPosition = interior.transform.position;
-                Vector3 oldPlayerPosition = transform.position;
-                Vector3 delta = new Vector3(0f, multiplayerInteriorYOffset, 0f);
-
-                if (float.IsNaN(oldInteriorPosition.y) || float.IsInfinity(oldInteriorPosition.y) ||
-                    float.IsNaN(oldPlayerPosition.y) || float.IsInfinity(oldPlayerPosition.y))
-                {
-                    Debug.LogWarning($"[InteriorNetworkSafety] Refusing invalid in-place interior conversion. reason={reason} interiorPos={oldInteriorPosition} playerPos={oldPlayerPosition}");
-                    return false;
-                }
-
-                ClearTransitionFallingDamage(reason + "-before-interior-offset");
-
-                // Children of the DaggerfallInterior (normal layout, imported enemies, doors,
-                // quest resources, etc.) inherit this move automatically.
-                interior.transform.position = oldInteriorPosition + delta;
-
-                // Some runtime save objects can be detached/parentless. Move those once as well
-                // so they cannot remain at the old SP-height copy.
-                int detachedObjectsMoved = ShiftDetachedActiveInteriorSaveObjects(delta);
-
-                transform.position = oldPlayerPosition + delta;
-                currentInteriorUsesMultiplayerYOffset = true;
-
-                SetStanding();
-                ClearTransitionFallingDamageWindow(reason + "-after-interior-offset");
-                ForceSendMultiplayerCoordinatesNow(reason + "-interior-offset-complete");
-
-                Debug.Log($"[InteriorNetworkSafety] Converted live SP-height interior to MP offset without exiting. reason={reason} interior={interior.name} oldRoot={oldInteriorPosition} newRoot={interior.transform.position} oldPlayer={oldPlayerPosition} newPlayer={transform.position} yOffset={multiplayerInteriorYOffset} detachedSaveObjectsMoved={detachedObjectsMoved}");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Debug.LogError($"[InteriorNetworkSafety] In-place interior MP-offset conversion failed. reason={reason} error={ex}");
-                return false;
-            }
-            finally
-            {
-                interiorNetworkOffsetConversionInProgress = false;
             }
         }
 
@@ -2295,25 +2081,6 @@ namespace DaggerfallWorkshop.Game
 
             bool multiplayerActive = NetworkServer.active || NetworkClient.active;
 
-            // Saves made inside MP-offset local building interiors need the same temporary
-            // Y offset when loaded in SP, otherwise the interior is recreated at normal SP Y
-            // while the saved player/enemy positions remain at the MP offset. In MP this is already
-            // handled by the normal active-network offset path.
-            if (playerPosition.savedInsideMultiplayerInterior)
-            {
-                pendingRecoveredMultiplayerInteriorSave = !multiplayerActive;
-                pendingRecoveredMultiplayerInteriorYOffset = playerPosition.savedMultiplayerInteriorYOffset != 0f
-                    ? playerPosition.savedMultiplayerInteriorYOffset
-                    : multiplayerInteriorYOffset;
-
-                Debug.Log($"[NetworkInteriorSave] Loading MP-offset interior save. networkActive={multiplayerActive} pendingOffset={pendingRecoveredMultiplayerInteriorSave} yOffset={pendingRecoveredMultiplayerInteriorYOffset}");
-            }
-            else
-            {
-                pendingRecoveredMultiplayerInteriorSave = false;
-                pendingRecoveredMultiplayerInteriorYOffset = multiplayerInteriorYOffset;
-            }
-
             // Any SP/MP dungeon save loaded while networking is active now enters through
             // the same host-authoritative dungeon request path. The saved instance id is
             // deliberately not used: region/location owns the live shared dungeon.
@@ -2499,7 +2266,6 @@ public static DaggerfallInteriorNetwork SpawnNetworkedInterior(
 
     Vector3 worldOffset = GameManager.Instance.StreamingWorld.WorldCompensation;
     Vector3 finalPos = door.ownerPosition + (Vector3)door.buildingMatrix.GetColumn(3) + worldOffset;
-    finalPos.y += multiplayerInteriorYOffset;
 
     netInterior.transform.position = finalPos;
     netInterior.transform.rotation = GameObjectHelper.QuaternionFromMatrix(door.buildingMatrix);
@@ -2604,10 +2370,8 @@ private IEnumerator WaitAndTeleportPlayer(DaggerfallInteriorNetwork netComp, Sta
         checkPosition = DaggerfallStaticDoors.GetDoorPosition(door);
         Debug.LogWarning("[InteriorNet] ⚠ No exact match for doorIndex, using fallback door position.");
     }*/
-// ✅ Use the clicked door position for entry. Networked interiors are placed at the
-// same X/Z as exterior buildings but shifted down by multiplayerInteriorYOffset.
-GameManager.Instance.PlayerEnterExit.currentInteriorUsesMultiplayerYOffset = true;
-Vector3 checkPosition = GetInteriorDoorSearchPositionFromExteriorDoor(door, true);
+// Use the clicked door position directly; interiors now use normal exterior height.
+Vector3 checkPosition = DaggerfallStaticDoors.GetDoorPosition(door);
 
 // ✅ Refine using enter marker
 if (interior.FindClosestEnterMarker(checkPosition, out Vector3 closestEnterMarkerPosition))
@@ -2662,6 +2426,7 @@ GameManager.Instance.PlayerObject.transform.position = landingPosition;
 GameManager.Instance.PlayerEnterExit.SetStanding();
 GameManager.Instance.PlayerEnterExit.ClearTransitionFallingDamageWindow("networked-interior-after-teleport");
 GameManager.Instance.PlayerEnterExit.EnableInteriorParent();
+GameManager.Instance.PlayerEnterExit.ForceSendMultiplayerCoordinatesNow("building-entered", true);
 
 Debug.Log("[InteriorNet] ✅ Player teleported to interior.");
 
@@ -3001,19 +2766,13 @@ GameManager.Instance.PlayerGPS.GetDiscoveredBuilding(door.buildingKey, out disco
 
             // Position interior directly inside of exterior
             // This helps with finding closest enter/exit point relative to player position
-            bool useMultiplayerInteriorYOffset = ShouldOffsetBuildingInteriorForMultiplayer();
-            currentInteriorUsesMultiplayerYOffset = useMultiplayerInteriorYOffset;
-
-            interior.transform.position = door.ownerPosition + (Vector3)door.buildingMatrix.GetColumn(3) + GetMultiplayerInteriorYOffsetVector(useMultiplayerInteriorYOffset);
+            interior.transform.position = door.ownerPosition + (Vector3)door.buildingMatrix.GetColumn(3);
             interior.transform.rotation = GameObjectHelper.QuaternionFromMatrix(door.buildingMatrix);
-
-            if (useMultiplayerInteriorYOffset)
-                Debug.Log($"[InteriorYOffset] Spawned offset building interior at {interior.transform.position} using yOffset={GetActiveInteriorYOffset()} pendingRecoveredMPInterior={pendingRecoveredMultiplayerInteriorSave}.");
 
             // Find closest enter marker to exterior door position within building interior
             // If a marker is found, it will be used as the new check position to find actual interior door
  
-checkPosition = GetInteriorDoorSearchPositionFromExteriorDoor(door, useMultiplayerInteriorYOffset);
+checkPosition = DaggerfallStaticDoors.GetDoorPosition(door);
 if (interior.FindClosestEnterMarker(checkPosition, out closestEnterMarkerPosition))
     checkPosition = closestEnterMarkerPosition;
 
@@ -3108,11 +2867,12 @@ if (interior.FindClosestEnterMarker(checkPosition, out closestEnterMarkerPositio
             Vector3 resolvedMultiplayerInteriorLanding = transform.position;
             DaggerfallInterior resolvedMultiplayerInterior = interior;
             bool considerMultiplayerInteriorLandingGuard =
-                useMultiplayerInteriorYOffset &&
                 (NetworkServer.active || NetworkClient.active) &&
                 doorOwner != null;
 
             EnableInteriorParent();
+            // Publish the exact building before quest/mod spawn requests on this connection.
+            ForceSendMultiplayerCoordinatesNow("building-entered", true);
 
             // Add quest resources
             GameObjectHelper.AddQuestResourceObjects(SiteTypes.Building, interior.transform, interior.EntryDoor.buildingKey);
@@ -3153,11 +2913,7 @@ if (interior.FindClosestEnterMarker(checkPosition, out closestEnterMarkerPositio
             if (doFade)
                 DaggerfallUI.Instance.FadeBehaviour.FadeHUDFromBlack();
 
-            // Pending recovered MP-interior offset is only for this one load/transition.
-            // currentInteriorUsesMultiplayerYOffset remains true until the player exits, so
-            // exterior-door matching still compensates correctly.
-            pendingRecoveredMultiplayerInteriorSave = false;
-            pendingRecoveredMultiplayerInteriorYOffset = multiplayerInteriorYOffset;
+
         }
 		
 		
@@ -3264,10 +3020,8 @@ if (interior.FindClosestEnterMarker(checkPosition, out closestEnterMarkerPositio
                 SaveLoadManager.CacheScene(interior.name);
 
             // Find closest exterior door and position player outside of it.
-            // If the interior was shifted down for multiplayer, compare against the exterior
-            // doors using the player's unshifted/original-height position.
             StaticDoor closestDoor;
-            Vector3 exteriorDoorSearchPosition = GetExteriorDoorSearchPositionFromInteriorPosition(transform.position);
+            Vector3 exteriorDoorSearchPosition = transform.position;
             Vector3 closestDoorPos = DaggerfallStaticDoors.FindClosestDoor(exteriorDoorSearchPosition, ExteriorDoors, out closestDoor);
             Vector3 normal = DaggerfallStaticDoors.GetDoorNormal(closestDoor);
             Vector3 position = closestDoorPos + normal * (controller.radius * 3f);
@@ -3287,7 +3041,7 @@ if (interior.FindClosestEnterMarker(checkPosition, out closestEnterMarkerPositio
             if (!global::MultiplayerPropertyManager.IsGuestShip)
                 SaveLoadManager.RestoreCachedScene(world.SceneName);
 
-            // Fire event
+            ForceSendMultiplayerCoordinatesNow("building-exited", true);
             RaiseOnTransitionExteriorEvent();
         }
 
@@ -3911,7 +3665,6 @@ private void HandleDungeonTransition(PlayerEnterExit.TransitionEventArgs args)
             world.suppressWorld = false;
             isPlayerInside = false;
             isPlayerInsideDungeon = false;
-            currentInteriorUsesMultiplayerYOffset = false;
 
             GameManager.UpdateShadowDistance();
         }
@@ -3946,7 +3699,6 @@ private void HandleDungeonTransition(PlayerEnterExit.TransitionEventArgs args)
                     Destroy(interior.gameObject);
                     buildingType = DFLocation.BuildingTypes.None;
                     factionID = 0;
-                    currentInteriorUsesMultiplayerYOffset = false;
                 }
             }
 
@@ -4701,7 +4453,7 @@ private IEnumerator FadedTransitionDungeonExterior()
 }
 
 
-        private void ForceSendMultiplayerCoordinatesNow(string reason)
+        private void ForceSendMultiplayerCoordinatesNow(string reason, bool publishBuilding = false)
         {
             try
             {
@@ -4715,7 +4467,10 @@ private IEnumerator FadedTransitionDungeonExterior()
 
                 PositionMultiplayer positionMultiplayer = localPlayer.GetComponent<PositionMultiplayer>();
                 if (positionMultiplayer != null)
+                {
                     positionMultiplayer.ForceSendCurrentCoordinatesNow(reason);
+                    if (publishBuilding) positionMultiplayer.PublishGameplayLocationNow();
+                }
             }
             catch (Exception ex)
             {
@@ -4851,20 +4606,12 @@ private IEnumerator FadedTransitionDungeonExterior()
 
             if (networkActive != lastNetworkActiveState)
             {
-                // Building interiors remain local/non-networked. When MP starts, preserve the
-                // current interior instead of forcing the player outside. An existing MP-offset
-                // interior is left untouched; an SP-height interior is shifted in-place together
-                // with the player and any detached active interior save objects.
+                // Keep the existing local interior at its normal height. Retain the
+                // startup quest replay after local enemies are converted/removed.
                 if (networkActive && IsPlayerInsideBuilding)
                 {
-                    if (!EnsureCurrentBuildingInteriorUsesMultiplayerOffset("network-started-while-inside-building"))
-                    {
-                        EmergencyExitBuildingForNetworkChange("network-started-interior-offset-conversion-failed");
-                    }
-                    else
-                    {
-                        QueueBuildingQuestFoeReplayAfterNetworkStart("network-started-while-inside-building");
-                    }
+                    ForceSendMultiplayerCoordinatesNow("network-started-inside-building", true);
+                    QueueBuildingQuestFoeReplayAfterNetworkStart("network-started-while-inside-building");
                 }
 
                 if (isPlayerInsideDungeon)
@@ -4933,7 +4680,7 @@ private IEnumerator FadedTransitionDungeonExterior()
                 Debug.LogWarning($"[InteriorNetworkSafety] Emergency building exterior transition. reason={reason} interior={(interior ? interior.name : "null")} buildingKey={(interior ? interior.EntryDoor.buildingKey : 0)} networkActive={(NetworkServer.active || NetworkClient.active)}");
 
                 // Use the normal building-exit path so exterior-door matching, scene cache,
-                // currentInteriorUsesMultiplayerYOffset compensation, and transition events remain consistent.
+                // placement and transition events remain consistent.
                 TransitionExterior(false);
                 return true;
             }
@@ -5061,7 +4808,7 @@ private IEnumerator FadedTransitionDungeonExterior()
             }
 
             // A door transition is a teleport, not a fall. Clear fall tracking before
-            // and after snapping because MP interiors can be shifted far below exterior Y.
+            // and after snapping to avoid carrying transition fall damage.
             ClearTransitionFallingDamage("SetStanding-before-raycast");
 
             // Snap player to ground
@@ -5310,9 +5057,8 @@ private IEnumerator FadedTransitionDungeonExterior()
 
             while (Time.realtimeSinceStartup < expiresAt)
             {
-                // Stop as soon as this is no longer the same live MP-offset building transition.
+                // Stop as soon as this is no longer the same live MP building transition.
                 if ((!NetworkServer.active && !NetworkClient.active) ||
-                    !currentInteriorUsesMultiplayerYOffset ||
                     !IsPlayerInsideBuilding ||
                     targetInterior == null ||
                     interior != targetInterior)

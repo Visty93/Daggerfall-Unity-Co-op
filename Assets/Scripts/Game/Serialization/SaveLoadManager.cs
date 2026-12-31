@@ -1081,6 +1081,9 @@ namespace DaggerfallWorkshop.Game.Serialization
             if (enemy.GetComponentInParent<PlayerMultiplayer>() != null)
                 return false;
 
+            var context = enemy.GetComponent<EnemyWorldPosition>();
+            if (context != null && !context.MatchesLocalContext()) return false;
+
             if ((enemy.transform.position - center).sqrMagnitude > keepDistanceSqr)
                 return false;
 
@@ -1276,11 +1279,42 @@ namespace DaggerfallWorkshop.Game.Serialization
 
         const float networkDungeonSaveKeepDistance = 400f;
 
+        // Normalize only the active building's old MP coordinate frame, before either
+        // SP restoration or the existing network enemy conversion consumes its records.
+        void NormalizeLegacyBuildingSave(SaveData_v1 save)
+        {
+            var p = save.playerData.playerPosition;
+            if (!p.insideBuilding || p.insideDungeon || !p.savedInsideMultiplayerInterior || p.unshiftedBuildingInterior) return;
+            float offset = p.savedMultiplayerInteriorYOffset != 0f ? p.savedMultiplayerInteriorYOffset : -250f;
+            if (float.IsNaN(offset) || float.IsInfinity(offset) || Mathf.Abs(offset) > 1000f) return;
+            Vector3 shift = new Vector3(0f, -offset, 0f);
+            p.position += shift;
+            if (save.enemyData != null)
+                foreach (var enemy in save.enemyData)
+                {
+                    if (enemy == null) continue;
+                    if (enemy.localPosition == enemy.currentPosition) enemy.localPosition += shift;
+                    enemy.currentPosition += shift;
+                }
+            if (save.lootContainers != null)
+                foreach (var loot in save.lootContainers)
+                {
+                    if (loot == null) continue;
+                    // Parented interior local positions already survive a root-height change.
+                    if (loot.localPosition == loot.currentPosition) loot.localPosition += shift;
+                    loot.currentPosition += shift;
+                }
+            p.savedMultiplayerInteriorYOffset = 0f;
+            p.unshiftedBuildingInterior = true;
+            Debug.Log("[NetworkInteriorSave] Migrated legacy building save to normal height. deltaY=" + shift.y);
+        }
+
         void PrepareNetworkDungeonSaveLoadPolicy(SaveData_v1 saveData)
         {
             if (saveData == null || saveData.playerData == null || saveData.playerData.playerPosition == null)
                 return;
 
+            NormalizeLegacyBuildingSave(saveData);
             PlayerPositionData_v1 playerPosition = saveData.playerData.playerPosition;
             bool networkActive = Mirror.NetworkServer.active || Mirror.NetworkClient.active;
 
@@ -1303,10 +1337,8 @@ namespace DaggerfallWorkshop.Game.Serialization
 
             if (networkActive && playerPosition.insideBuilding)
             {
-                // Every building interior loaded while multiplayer is already active is rebuilt at
-                // the MP interior height, regardless of whether the source save was made in SP or MP.
-                // Suppress ordinary SerializableStateManager enemy restoration in both cases, or an
-                // SP save restores a local/non-networked foe at its old SP-height world position.
+                // Building geometry remains local. Suppress ordinary local-enemy restoration
+                // while connected so saved enemies are recreated through the network path.
                 // Keep nearby records and recreate them through the existing host/client network path.
                 pendingMultiplayerInteriorEnemyNetworkSpawnData = FilterEnemyDataNearPlayer(
                     saveData.enemyData,
@@ -1593,8 +1625,9 @@ namespace DaggerfallWorkshop.Game.Serialization
                 yield break;
             }
 
-            // Use the player as the common coordinate reference. For an SP interior save loaded
-            // during MP this resolves to about -250; for an MP-offset save it resolves to zero.
+            spawner.GetComponent<PositionMultiplayer>()?.PublishGameplayLocationNow();
+            // Use the restored player as the common coordinate reference. Legacy saves have
+            // already been normalized; only any final placement adjustment remains.
             // Apply only Y so tiny landing/collider differences cannot displace foes in X/Z.
             float savedToLiveYOffset = restoredPlayerTransform.position.y - savedPlayerPosition.y;
             if (float.IsNaN(savedToLiveYOffset) || float.IsInfinity(savedToLiveYOffset) ||

@@ -430,6 +430,7 @@ public class TimeCatcher : NetworkBehaviour
         uint leader;
         if (!ServerMatchesRoute(party, epoch, out leader) || leader != netId)
             return;
+        ShopSync.ObservePartyDate(party, epoch, seconds);
         foreach (NetworkConnection connection in MultiplayerPartyManager.ServerGetPartyConnections(netId))
         {
             if (connection == null || !connection.isReady || connection.identity == null || connection.identity.netId == netId)
@@ -474,6 +475,7 @@ public class TimeCatcher : NetworkBehaviour
         uint leader;
         if (!ServerMatchesRoute(party, epoch, out leader) || leader != netId)
             return;
+        ShopSync.ObservePartyDate(party, epoch, seconds);
         TimeCatcher follower = FindServerClock(requester);
         if (follower != null && requester != netId)
             follower.SendPartySample(party, epoch, netId, token, seconds, true);

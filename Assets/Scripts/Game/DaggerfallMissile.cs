@@ -495,6 +495,7 @@ namespace DaggerfallWorkshop.Game
             if (payloadTarget == null || payloadTarget == caster || targetEntities.Contains(payloadTarget))
                 return false;
 
+            if (caster != null && !EnemyWorldPosition.CanInteract(caster.gameObject, payloadTarget.gameObject)) return false;
             targetEntities.Add(payloadTarget);
             return true;
         }
@@ -621,6 +622,8 @@ namespace DaggerfallWorkshop.Game
                     (collision != null ? collision.gameObject.GetComponentInParent<global::PlayerMultiplayer>() : null);
                 if (shell != null) entityBehaviour = shell.GetComponent<DaggerfallEntityBehaviour>();
             }
+            if (entityBehaviour != null && caster != null &&
+                !EnemyWorldPosition.CanInteract(caster.gameObject, entityBehaviour.gameObject)) return;
             if (LocalPlayerOnlyPayload && entityBehaviour != null && ResolvePayloadTarget(entityBehaviour) == null)
                 return;
 
@@ -830,6 +833,7 @@ namespace DaggerfallWorkshop.Game
                     continue;
 
                 DaggerfallEntityBehaviour payloadTarget = ResolvePayloadTarget(aoeEntity);
+                if (payloadTarget && caster != null && !EnemyWorldPosition.CanInteract(caster.gameObject, payloadTarget.gameObject)) continue;
                 if (payloadTarget && !targetEntities.Contains(payloadTarget) && !entities.Contains(payloadTarget))
                 {
                     entities.Add(payloadTarget);
@@ -958,7 +962,8 @@ namespace DaggerfallWorkshop.Game
             {
                 if (OwnerImpact != null)
                     foreach (DaggerfallEntityBehaviour victim in targetEntities)
-                        OwnerImpact(victim);
+                        if (victim != null && (caster == null || EnemyWorldPosition.CanInteract(caster.gameObject, victim.gameObject)))
+                            OwnerImpact(victim);
                 return; // The receiving authority applies the spell once.
             }
             if (payload == null || targetEntities.Count == 0)
@@ -970,6 +975,7 @@ namespace DaggerfallWorkshop.Game
                 if (payloadTarget == null || payloadTarget == caster)
                     continue;
 
+                if (caster != null && !EnemyWorldPosition.CanInteract(caster.gameObject, payloadTarget.gameObject)) continue;
                 // Target must have an effect manager component
                 EntityEffectManager effectManager = payloadTarget.GetComponent<EntityEffectManager>();
                 if (!effectManager)

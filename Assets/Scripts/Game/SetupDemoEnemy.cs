@@ -654,11 +654,22 @@ namespace DaggerfallWorkshop.Game
             player.CmdDestroyOriginExternalFoe(enemyNetId);
         }
 
-        // Called by EnemyMotor only on its actual provocation path, not by the
-        // initial hostility snapshot. Applies only to opt-in spawner-owned allies.
+        // The standard CreateFoe/FoeSpawner path supplies AlliedToPlayer without
+        // an explicit SpawnTeamOverride. Both forms of spawn allegiance use the
+        // same authoritative provocation mechanism. Do not include an ordinary
+        // enemy that has merely been pacified, or managed crime guards.
+        private bool HasSpawnAllegianceToBreak()
+        {
+            return !IsManagedCityGuard &&
+                (SpawnTeamOverride == (int)MobileTeams.PlayerAlly ||
+                (SpawnTeamOverride < 0 && AlliedToPlayer));
+        }
+
+        // Called by EnemyMotor on actual provocation, not a received hostility
+        // snapshot. Ordinary and explicitly allied spawns can both retaliate.
         public void HandleSpawnAllyProvocation(DaggerfallEntityBehaviour attacker)
         {
-            if (SpawnTeamOverride != (int)MobileTeams.PlayerAlly || attacker == null) return;
+            if (!HasSpawnAllegianceToBreak() || attacker == null) return;
             bool localPlayer = GameManager.Instance != null && attacker == GameManager.Instance.PlayerEntityBehaviour;
             bool networkPlayer = attacker.GetComponentInParent<PlayerMultiplayer>() != null;
             if (!localPlayer && !networkPlayer) return;
@@ -688,13 +699,13 @@ namespace DaggerfallWorkshop.Game
             if (motor != null) motor.IsHostile = true;
             ApplyBackingHostilityReaction(true);
             if (isServer) SyncedMotorIsHostile = true;
-            Debug.Log($"[SpawnAllegiance] Player provoked '{name}'; team={defaults.Team}, allied=false.");
+            Debug.Log($"[SpawnAllegiance] Player provoked '{name}'; team={defaults.Team}, allied=false, net={netId}, server={isServer}.");
         }
 
         [Command(requiresAuthority = false)]
         void CmdProvokeSpawnAlly(NetworkConnectionToClient sender = null)
         {
-            if (SpawnTeamOverride != (int)MobileTeams.PlayerAlly || sender == null || sender.identity == null) return;
+            if (!HasSpawnAllegianceToBreak() || sender == null || sender.identity == null) return;
             var player = sender.identity.GetComponent<PlayerMultiplayer>();
             var position = sender.identity.GetComponent<PositionMultiplayer>();
             var world = GetComponent<EnemyWorldPosition>();
@@ -1116,11 +1127,14 @@ private void ApplyHostilityStateLocally(bool makeHostile, string reason, bool as
         {
             var playerAttacker = GameManager.Instance != null ? GameManager.Instance.PlayerEntityBehaviour : null;
             // A spawner's hostile reaction is not evidence the local player hit
-            // it. In particular, PlayerAlly guards can attack OTHER hostile teams.
-            if (assignLocalPlayerAsAttacker && playerAttacker != null && SpawnTeamOverride < 0)
+            // it. Player allies can attack OTHER hostile teams. An ordinary ally
+            // with no explicit team override must also retain its allegiance here.
+            // Observers must retain the synchronized state even outside the enemy's building.
+            // A rejected local target must never discard that state.
+            motor.IsHostile = true;
+            if (assignLocalPlayerAsAttacker && playerAttacker != null && SpawnTeamOverride < 0 && !AlliedToPlayer &&
+                EnemyWorldPosition.CanInteract(gameObject, playerAttacker.gameObject))
                 motor.MakeEnemyHostileToAttacker(playerAttacker);
-            else
-                motor.IsHostile = true;
         }
         else
         {
@@ -1550,9 +1564,15 @@ public override void OnStartServer()
             return;
         }
 
+        // Preserve the ally flag supplied by normal CreateFoe callers when
+        // there is no explicit team override. The backing MobileEnemy.Team and
+        // Entity.Team must agree on both host and clients before provocation.
         mobileEnemy.Team = SpawnTeamOverride >= 0 && System.Enum.IsDefined(typeof(MobileTeams), SpawnTeamOverride)
-            ? (MobileTeams)SpawnTeamOverride : enemyDefinition.Team;
+            ? (MobileTeams)SpawnTeamOverride
+            : (AlliedToPlayer && !IsManagedCityGuard ? MobileTeams.PlayerAlly : enemyDefinition.Team);
         enemyEntity.SetMobileEnemy(mobileEnemy);
+        if (SpawnTeamOverride < 0 && AlliedToPlayer && !IsManagedCityGuard)
+            enemyEntity.Team = MobileTeams.PlayerAlly;
 
         EnemyType = (MobileTypes)mobileEnemy.ID;
         EnemyGender = mobileEnemy.Gender;
@@ -2199,4 +2219,5 @@ public void ApplyEnemySettingsWithScalingLevel(
         }
     }
 }
+
 

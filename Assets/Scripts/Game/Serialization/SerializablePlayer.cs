@@ -37,12 +37,6 @@ namespace DaggerfallWorkshop.Game.Serialization
         WeaponManager weaponManager;
         TransportManager transportManager;
 
-        // Must match PlayerEnterExit.multiplayerInteriorYOffset.
-        // Used only when loading a normal SP building-interior save while MP is already active.
-        // PlayerEnterExit will lower the rebuilt interior in active MP, so the saved SP player
-        // position must be lowered by the same amount after SerializablePlayer restores it.
-        const float multiplayerBuildingInteriorYOffset = -250f;
-
         #endregion
 
         #region Properties
@@ -293,19 +287,17 @@ namespace DaggerfallWorkshop.Game.Serialization
                 Debug.Log($"[NetworkDungeonSave] Saved dungeon-local player position dungeon='{playerPosition.savedDungeonRegionName}/{playerPosition.savedDungeonLocationName}' mapId={playerPosition.savedDungeonMapId} networkOrRecovered={playerPosition.savedInsideNetworkDungeon} dungeonY={savedDungeon.transform.position.y} local={playerPosition.savedDungeonLocalPosition} world={playerPosition.position} entranceDF={playerPosition.worldPosX}/{playerPosition.worldPosZ}");
             }
 
-            // Mark saves made inside MP building interiors. These interiors are local/non-networked,
-            // but while MP is active PlayerEnterExit offsets them downward. If this save is loaded
-            // in SP, the interior must be recreated with the same temporary offset so the saved
-            // player/enemy positions do not fall below the building. If loaded while MP is active,
-            // saved local enemies are suppressed by SaveLoadManager so host/network state remains authoritative.
+            // Preserve the MP save marker for client network-enemy capture/conversion.
+            // New building saves use normal height; legacy offset saves are migrated on load.
             if ((Mirror.NetworkServer.active || Mirror.NetworkClient.active) &&
                 playerEnterExit.IsPlayerInsideBuilding &&
                 playerEnterExit.Interior != null)
             {
                 playerPosition.savedInsideMultiplayerInterior = true;
-                playerPosition.savedMultiplayerInteriorYOffset = -250f;
+                playerPosition.savedMultiplayerInteriorYOffset = 0f;
+                playerPosition.unshiftedBuildingInterior = true;
 
-                Debug.Log($"[NetworkInteriorSave] Saved player inside MP-offset interior yOffset={playerPosition.savedMultiplayerInteriorYOffset} pos={playerPosition.position}");
+                Debug.Log($"[NetworkInteriorSave] Saved player inside building interior yOffset={playerPosition.savedMultiplayerInteriorYOffset} pos={playerPosition.position}");
             }
 
             return playerPosition;
@@ -550,16 +542,6 @@ namespace DaggerfallWorkshop.Game.Serialization
             {
                 Vector3 restoredPosition = positionData.position;
 
-                // Loading a normal SP save inside a building while MP is active is a special case.
-                // PlayerEnterExit rebuilds building interiors at the MP Y offset whenever network is active,
-                // but the saved SP player transform is still at the normal SP interior height. Lower the
-                // player by the same fixed offset so player and rebuilt interior remain aligned.
-                if (ShouldLowerSPInteriorSavePositionForActiveMultiplayer(positionData))
-                {
-                    restoredPosition.y += multiplayerBuildingInteriorYOffset;
-                    Debug.Log($"[NetworkInteriorSave] Lowered SP-saved building player position for active MP load by {multiplayerBuildingInteriorYOffset}. savedY={positionData.position.y} restoredY={restoredPosition.y}");
-                }
-
                 transform.position = restoredPosition;
             }
 
@@ -593,26 +575,6 @@ namespace DaggerfallWorkshop.Game.Serialization
             // suppress only the old raw transform position.
             playerMouseLook.SetFacing(positionData.yaw, positionData.pitch);
             playerMotor.IsCrouching = positionData.isCrouching;
-        }
-
-        bool ShouldLowerSPInteriorSavePositionForActiveMultiplayer(PlayerPositionData_v1 positionData)
-        {
-            if (positionData == null)
-                return false;
-
-            // Only building interiors use the local MP -Y offset.
-            if (!positionData.insideBuilding || positionData.insideDungeon)
-                return false;
-
-            // If the save was already made in an MP-offset interior, the stored player position
-            // is already lowered. Do not lower it again.
-            if (positionData.savedInsideMultiplayerInterior)
-                return false;
-
-            // This adjustment is only needed while loading into an active MP session, because
-            // PlayerEnterExit.ShouldOffsetBuildingInteriorForMultiplayer() will rebuild the
-            // interior at multiplayerInteriorYOffset when NetworkServer/NetworkClient is active.
-            return Mirror.NetworkServer.active || Mirror.NetworkClient.active;
         }
 
         void RestoreExteriorPositionHandler(GameObject player, PlayerPositionData_v1 data, WorldContext playerContext)

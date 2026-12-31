@@ -54,6 +54,8 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
     const int ActionSetLeaderTime = 8;
     const int ActionSetRestTogether = 9;
     const int ActionSetTravelTogether = 10;
+    const int ActionSetWorldSimulation = 11;
+    const int ActionSetShopSync = 12;
     // Travel Together has its own fixed range, separate from the adjustable rest radius.
     const int TravelTogetherRadiusMeters = 10;
     const float TravelTogetherSessionTimeout = 90f;
@@ -79,6 +81,9 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         public bool[] leaderControlsTime;
         public bool[] restTogether;
         public bool[] travelTogether;
+        public bool[] worldSimulationSync;
+        public bool[] shopSync;
+        public ulong[] worldEpochs;
         public int[] memberCounts;
         public string[] playerNames;
     }
@@ -105,6 +110,9 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         public bool LeaderControlsTime = true;
         public bool RestTogether = true;
         public bool TravelTogether = false;
+        public bool WorldSimulationSync = true;
+        public bool ShopSyncEnabled = true;
+        public ulong WorldEpoch;
         public int MemberCount;
         public string PlayerName;
     }
@@ -126,6 +134,9 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         public bool leaderControlsTime = true;
         public bool restTogether = true;
         public bool travelTogether = false;
+        public bool worldSimulationSync = true;
+        public bool shopSync = true;
+        public ulong worldEpoch = 1UL;
         public readonly HashSet<uint> members = new HashSet<uint>();
     }
 
@@ -696,6 +707,9 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
             LeaderControlsTime = source.LeaderControlsTime,
             RestTogether = source.RestTogether,
             TravelTogether = source.TravelTogether,
+            WorldSimulationSync = source.WorldSimulationSync,
+            ShopSyncEnabled = source.ShopSyncEnabled,
+            WorldEpoch = source.WorldEpoch,
             MemberCount = source.MemberCount,
             PlayerName = source.PlayerName,
         };
@@ -738,6 +752,9 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
             LeaderControlsTime = party.leaderControlsTime,
             RestTogether = party.restTogether,
             TravelTogether = party.travelTogether,
+            WorldSimulationSync = party.worldSimulationSync,
+            ShopSyncEnabled = party.shopSync,
+            WorldEpoch = party.worldEpoch,
             MemberCount = party.members.Count,
             PlayerName = ResolveServerPlayerName(netId),
         };
@@ -2090,6 +2107,8 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
                 "Quest sharing: " + QuestModeLabel(localState.QuestMode),
                 "Rest Together: " + (localState.RestTogether ? "On" : "Off"),
                 "Travel Together: " + (localState.TravelTogether ? "On" : "Off"),
+                "World simulation sync: " + (localState.WorldSimulationSync ? "On" : "Off"),
+                "Shop sync: " + (localState.ShopSyncEnabled ? "On" : "Off"),
                 "",
                 "Only the party leader can change these rules.",
                 "Automatic shares new quests.",
@@ -2150,7 +2169,7 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         uiManager.PushWindow(picker);
     }
 
-    // Keep the party rules window open after a change. All three policies are
+    // Keep the party rules window open after a change. All policies are
     // represented the same way: selecting a row advances to its next choice.
     // The latest server snapshot refreshes the labels, including rejected edits.
     static void OpenLivePartyRulesPicker(IUserInterfaceManager uiManager,
@@ -2162,6 +2181,8 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         bool leaderOnly = initialState.LeaderControlsTime;
         bool restTogether = initialState.RestTogether;
         bool travelTogether = initialState.TravelTogether;
+        bool worldSimulation = initialState.WorldSimulationSync;
+        bool shopSync = initialState.ShopSyncEnabled;
         OptionsMultiplayer.QuestSyncMode questMode = initialState.QuestMode;
 
         DaggerfallListPickerWindow picker = new DaggerfallListPickerWindow(uiManager, previous);
@@ -2175,10 +2196,12 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
                 "Quest sharing: " + QuestModeLabel(questMode),
                 "Rest Together: " + (restTogether ? "On" : "Off"),
                 "Travel Together: " + (travelTogether ? "On" : "Off"),
+                "World simulation sync: " + (worldSimulation ? "On" : "Off"),
+                "Shop sync: " + (shopSync ? "On" : "Off"),
                 "Explain party rules...",
                 "Back",
             });
-            picker.ListBox.SelectedIndex = Mathf.Clamp(selectedIndex, 0, 5);
+            picker.ListBox.SelectedIndex = Mathf.Clamp(selectedIndex, 0, 7);
         };
 
         // Server snapshot is authoritative. Keep the currently open picker in sync
@@ -2196,6 +2219,8 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
             questMode = latest.QuestMode;
             restTogether = latest.RestTogether;
             travelTogether = latest.TravelTogether;
+            worldSimulation = latest.WorldSimulationSync;
+            shopSync = latest.ShopSyncEnabled;
             updateLabels();
         };
         PartyStateChanged += onPartyChanged;
@@ -2203,12 +2228,12 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         updateLabels();
         picker.OnItemPicked += (index, itemString) =>
         {
-            if (index == 5)
+            if (index == 7)
             {
                 picker.CloseWindow();
                 return;
             }
-            if (index == 4)
+            if (index == 6)
             {
                 DaggerfallMessageBox help = new DaggerfallMessageBox(uiManager, picker, true);
                 help.SetText(new string[]
@@ -2232,12 +2257,21 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
                     "Each traveler pays their own fare.",
                     "Cautious travel restores health and stamina.",
                     "The party clock advances once.",
+                    "",
+                    "WORLD SIMULATION SYNC",
+                    "On: Share regional events, faction politics, prices and common rumors.",
+                    "Off: Run independent simulations.",
+                    "Personal reputations and quest rumors are not shared.",
+                    "",
+                    "SHOP SYNC",
+                    "On: Share normal shop stock and restock by party time.",
+                    "Off: Vanilla individual shops. Prices and crime remain individual.",
                 });
                 help.ClickAnywhereToClose = true;
                 uiManager.PushWindow(help);
                 return;
             }
-            if (index < 0 || index > 3) return;
+            if (index < 0 || index > 5) return;
             PartyClientState current;
             if (!TryGetClientState(localNetId, out current) || current == null ||
                 current.PartyId != partyId || current.LeaderNetId != localNetId)
@@ -2263,6 +2297,14 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
                 case 3:
                     travelTogether = !travelTogether;
                     SendAction(ActionSetTravelTogether, travelTogether ? 1U : 0U, partyId, 0U);
+                    break;
+                case 4:
+                    worldSimulation = !worldSimulation;
+                    SendAction(ActionSetWorldSimulation, worldSimulation ? 1U : 0U, partyId, 0U);
+                    break;
+                case 5:
+                    shopSync = !shopSync;
+                    SendAction(ActionSetShopSync, shopSync ? 1U : 0U, partyId, 0U);
                     break;
             }
             // Do not close the popup. Refresh immediately, then reconcile with
@@ -2303,6 +2345,104 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         uint local = GetLocalNetId();
         if (local == 0U || !TryGetClientState(local, out state) || state == null || state.LeaderNetId != local) return;
         SendAction(ActionSetQuestMode, (uint)mode, state.PartyId, 0U);
+    }
+
+    // Separate from the party clock: toggling simulation never changes time/weather epochs.
+    void ServerSetShopSync(ServerMember source, ulong expectedParty, uint enabled)
+    {
+        ServerParty party;
+        if (enabled > 1 || !TryGetParty(source, out party) || party.id != expectedParty || party.leaderNetId != source.netId) return;
+        if (party.shopSync == (enabled != 0)) return;
+        party.shopSync = enabled != 0;
+        MarkServerStateDirty();
+        BroadcastSnapshot();
+    }
+
+    public static bool TryGetLocalShopRoute(out ulong party, out ulong epoch)
+    {
+        party = epoch = 0;
+        PartyClientState state;
+        if (!TryGetLocalWorldSimulationState(out state) || state == null || !state.ShopSyncEnabled || state.MemberCount < 2) return false;
+        party = state.PartyId; epoch = state.TimeEpoch;
+        return party != 0 && epoch != 0;
+    }
+
+    public static bool ServerTryGetShopRoute(uint player, out ulong party, out ulong epoch)
+    {
+        party = epoch = 0;
+        if (!NetworkServer.active || instance == null) return false;
+        ServerMember member; ServerParty p;
+        if (!instance.serverMembers.TryGetValue(player, out member) || !instance.TryGetParty(member, out p) || !p.shopSync || p.members.Count < 2) return false;
+        party = p.id; epoch = p.timeEpoch;
+        return true;
+    }
+
+    void ServerSetWorldSimulation(ServerMember source, ulong expectedParty, uint enabled)
+    {
+        ServerParty party;
+        if (enabled > 1U || !TryGetParty(source, out party) ||
+            party.id != expectedParty || party.leaderNetId != source.netId)
+            return;
+        bool value = enabled != 0U;
+        if (party.worldSimulationSync == value) return;
+        party.worldSimulationSync = value;
+        AdvanceWorldEpoch(party);
+        WorldStateCatcher.ClearServerParty(party.id);
+        MarkServerStateDirty();
+        BroadcastSnapshot();
+        Debug.Log("[WorldStateMP] Party " + party.id + " sync=" + value);
+    }
+
+    static void AdvanceWorldEpoch(ServerParty party)
+    {
+        if (++party.worldEpoch == 0UL) ++party.worldEpoch;
+    }
+
+    // Local queries use the live server record even when the listen-host is a follower.
+    public static bool TryGetLocalWorldSimulationState(out PartyClientState state)
+    {
+        state = null;
+        uint local = GetLocalNetId();
+        if (local == 0U || instance == null) return false;
+        return NetworkServer.active ? instance.TryBuildClientStateFromServer(local, out state) :
+            TryGetClientState(local, out state);
+    }
+
+    // Hot-path route lookup avoids constructing a roster entry / scanning player names.
+    public static bool TryGetLocalWorldSimulationRoute(out uint local, out ulong partyId,
+        out uint leader, out ulong epoch)
+    {
+        local = GetLocalNetId();
+        partyId = epoch = 0UL;
+        leader = 0U;
+        if (local == 0U || instance == null) return false;
+        if (NetworkServer.active)
+            return ServerTryGetWorldSimulationRoute(local, out partyId, out leader, out epoch);
+        PartyClientState s;
+        if (!TryGetClientState(local, out s) || s == null || !s.WorldSimulationSync ||
+            s.MemberCount < 2 || s.PartyId == 0UL || s.WorldEpoch == 0UL || s.LeaderNetId == 0U)
+            return false;
+        partyId = s.PartyId;
+        leader = s.LeaderNetId;
+        epoch = s.WorldEpoch;
+        return true;
+    }
+
+    public static bool ServerTryGetWorldSimulationRoute(uint playerNetId, out ulong partyId,
+        out uint leaderNetId, out ulong epoch)
+    {
+        partyId = epoch = 0UL;
+        leaderNetId = 0U;
+        if (!NetworkServer.active || instance == null) return false;
+        ServerMember member;
+        ServerParty party;
+        if (!instance.serverMembers.TryGetValue(playerNetId, out member) ||
+            !instance.TryGetParty(member, out party) || !party.worldSimulationSync ||
+            party.members.Count < 2) return false;
+        partyId = party.id;
+        leaderNetId = party.leaderNetId;
+        epoch = party.worldEpoch;
+        return true;
     }
 
     void ServerSetTravelTogether(ServerMember source, ulong expectedParty, uint enabled)
@@ -2689,6 +2829,8 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
             RemoveTravelSessionsForParty(party.id);
             party.members.Remove(member.netId);
             party.timeEpoch++; // Invalidate time packets from the previous membership/leadership.
+            AdvanceWorldEpoch(party);
+            if (party.members.Count < 2) WorldStateCatcher.ClearServerParty(party.id);
 
             if (party.members.Count == 0)
             {
@@ -2741,6 +2883,12 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
                 break;
             case ActionSetTravelTogether:
                 ServerSetTravelTogether(source, request.partyId, request.targetNetId);
+                break;
+            case ActionSetWorldSimulation:
+                ServerSetWorldSimulation(source, request.partyId, request.targetNetId);
+                break;
+            case ActionSetShopSync:
+                ServerSetShopSync(source, request.partyId, request.targetNetId);
                 break;
             case ActionSetLeaderTime:
                 ServerSetLeaderTime(source, request.partyId, request.targetNetId);
@@ -2855,6 +3003,7 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         RemoveMemberFromParty(target, false);
         destination.members.Add(target.netId);
         destination.timeEpoch++;
+        AdvanceWorldEpoch(destination);
         target.partyId = destination.id;
 
         string targetName = ResolveServerPlayerName(target.netId);
@@ -2942,6 +3091,7 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
         EndServerRestSession(party.id);
         party.leaderNetId = targetNetId;
         party.timeEpoch++;
+        AdvanceWorldEpoch(party);
         NotifyParty(party, ResolveServerPlayerName(targetNetId) + " is now the party leader.");
         MarkServerStateDirty();
     }
@@ -2993,6 +3143,9 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
             leaderControlsTime = new bool[ids.Count],
             restTogether = new bool[ids.Count],
             travelTogether = new bool[ids.Count],
+            worldSimulationSync = new bool[ids.Count],
+            shopSync = new bool[ids.Count],
+            worldEpochs = new ulong[ids.Count],
             memberCounts = new int[ids.Count],
             playerNames = new string[ids.Count],
         };
@@ -3012,6 +3165,9 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
             snapshot.leaderControlsTime[i] = party == null || party.leaderControlsTime;
             snapshot.restTogether[i] = party == null || party.restTogether;
             snapshot.travelTogether[i] = party != null && party.travelTogether;
+            snapshot.worldSimulationSync[i] = party == null || party.worldSimulationSync;
+            snapshot.shopSync[i] = party == null || party.shopSync;
+            snapshot.worldEpochs[i] = party != null ? party.worldEpoch : 0UL;
             snapshot.memberCounts[i] = party != null ? Mathf.Max(1, party.members.Count) : 1;
             snapshot.playerNames[i] = ResolveServerPlayerName(netId);
         }
@@ -3105,6 +3261,9 @@ public sealed class MultiplayerPartyManager : MonoBehaviour
                 LeaderControlsTime = message.leaderControlsTime == null || i >= message.leaderControlsTime.Length || message.leaderControlsTime[i],
                 RestTogether = message.restTogether == null || i >= message.restTogether.Length || message.restTogether[i],
                 TravelTogether = message.travelTogether != null && i < message.travelTogether.Length && message.travelTogether[i],
+                WorldSimulationSync = message.worldSimulationSync == null || i >= message.worldSimulationSync.Length || message.worldSimulationSync[i],
+                ShopSyncEnabled = message.shopSync == null || i >= message.shopSync.Length || message.shopSync[i],
+                WorldEpoch = message.worldEpochs != null && i < message.worldEpochs.Length ? message.worldEpochs[i] : 0UL,
                 MemberCount = message.memberCounts != null && i < message.memberCounts.Length ? Mathf.Max(1, message.memberCounts[i]) : 1,
                 PlayerName = message.playerNames != null && i < message.playerNames.Length ? message.playerNames[i] : "Player " + netId,
             };

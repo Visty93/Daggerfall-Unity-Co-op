@@ -40,6 +40,24 @@ public class PlayerAssets : NetworkBehaviour
     [SyncVar]
     public string playerName;
 
+    // One atomic, cosmetic-only SyncVar; allow-listed class artwork and RGB tint.
+    [SyncVar]
+    private ulong ownSpriteVisual;
+    [SyncVar]
+    private bool ownSpriteFace;
+    [SyncVar]
+    private bool ownSpriteSkin;
+    [SyncVar]
+    private uint ownMetalVisual;
+    [SyncVar]
+    private uint ownCustomSkinVisual;
+    private ulong lastSentOwnSpriteVisual = ulong.MaxValue;
+    private bool lastSentOwnSpriteFace;
+    private bool lastSentOwnSpriteSkin;
+    private uint lastSentOwnMetalVisual=uint.MaxValue;
+    private uint lastSentCustomSkinVisual=uint.MaxValue;
+    private float nextOwnVisualSendTime;
+
     // Party-HUD portrait identity. faceArchive is synced directly so custom/modded
     // race templates can provide their own paper-doll head archive without the HUD
     // having to hard-code only the eight vanilla race classes.
@@ -164,7 +182,9 @@ public class PlayerAssets : NetworkBehaviour
     {
         if (isLocalPlayer)
         {
+            PlayerVisualOptions.TickPaperdollShortcut();
             TrackLocalCharacterProfile();
+            TrackLocalOwnSpriteVisual();
             TrackLocalHorseMountedState();
             TrackLocalLycanthropeVisualState();
             TrackLocalPaperdollCrouch();
@@ -179,7 +199,9 @@ public class PlayerAssets : NetworkBehaviour
 
     void init()
     {
+        PlayerVisualOptions.ResetPaperdollShortcut();
         TrackLocalCharacterProfile(true);
+        TrackLocalOwnSpriteVisual();
         TrackLocalHorseMountedState(true);
         TrackLocalLycanthropeVisualState(true);
         TrackLocalPaperdollCrouch(true);
@@ -250,6 +272,59 @@ public class PlayerAssets : NetworkBehaviour
         }
 
         return pendingStableSamples >= LOCAL_PROFILE_STABLE_SAMPLE_COUNT;
+    }
+
+    private void TrackLocalOwnSpriteVisual()
+    {
+        if (!isLocalPlayer || !NetworkClient.active || netId == 0 || Time.unscaledTime < nextOwnVisualSendTime)
+            return;
+        // A newly loaded character's race/portrait/gender must settle
+        // before its per-character artwork gender is sent to other peers.
+        if(IsSaveLoadInProgressNow()||Time.realtimeSinceStartup<localProfileHoldUntilRealtime)
+            return;
+        PlayerEntity current=GameManager.HasInstance?GameManager.Instance.PlayerEntity:null;
+        if(current==null||current.Career==null||current.BirthRaceTemplate==null||
+            IsObviousPlaceholderProfile(current.Career.Name,current.Name)||
+            !string.Equals(current.Name,lastSentPlayerName,StringComparison.Ordinal)||
+            !string.Equals(current.Career.Name,lastSentJob,StringComparison.Ordinal)||
+            (current.Gender==Genders.Male?0:1)!=lastSentGender||
+            (int)current.BirthRaceTemplate.ID!=lastSentRace||
+            Mathf.Clamp(current.FaceIndex,0,9)!=lastSentFaceIndex||
+            !string.Equals(current.Gender==Genders.Male?current.BirthRaceTemplate.PaperDollHeadsMale:
+                current.BirthRaceTemplate.PaperDollHeadsFemale,lastSentFaceArchive,StringComparison.Ordinal))
+            return;
+        nextOwnVisualSendTime = Time.unscaledTime + 0.2f;
+        ulong value = PlayerVisualOptions.PackedVisual;
+        bool face = PlayerVisualOptions.UseCharacterFace;
+        bool skin=PlayerVisualOptions.UseCharacterSkin;
+        uint metal=PlayerVisualOptions.PackedMetalVisual;
+        uint customSkin=PlayerVisualOptions.PackedCustomSkinVisual;
+        if (lastSentOwnSpriteVisual == value && lastSentOwnSpriteFace == face && lastSentOwnSpriteSkin==skin &&
+            lastSentOwnMetalVisual==metal && lastSentCustomSkinVisual==customSkin) return;
+        lastSentOwnSpriteVisual = value;
+        lastSentOwnSpriteFace = face;
+        lastSentOwnSpriteSkin=skin;
+        lastSentOwnMetalVisual=metal;
+        lastSentCustomSkinVisual=customSkin;
+        if (isServer)
+        {
+            ownSpriteVisual = PlayerVisualOptions.ValidateVisual(value);
+            ownSpriteFace = face;
+            ownSpriteSkin=skin;
+            ownMetalVisual=PlayerVisualOptions.ValidateMetalVisual(metal);
+            ownCustomSkinVisual=PlayerVisualOptions.ValidateCustomSkinVisual(customSkin);
+        }
+        else CmdSetOwnSpriteVisual(value,face,skin,metal,customSkin);
+    }
+
+    [Command]
+    private void CmdSetOwnSpriteVisual(ulong value,bool face,bool skin,uint metal,uint customSkin)
+    {
+        ownSpriteVisual = PlayerVisualOptions.ValidateVisual(value);
+        ownSpriteFace = face;
+        ownSpriteSkin=skin;
+        ownMetalVisual=PlayerVisualOptions.ValidateMetalVisual(metal);
+        ownCustomSkinVisual=PlayerVisualOptions.ValidateCustomSkinVisual(customSkin);
     }
 
     private void TrackLocalCharacterProfile(bool force = false)
@@ -693,6 +768,16 @@ public class PlayerAssets : NetworkBehaviour
         if (!force && !HasRemoteProfileBeenStableLongEnough())
             return;
 
+        if (spriteMultiplayer != null)
+        {
+            // Viewer preference, never a change to the sender's SyncVars.
+            bool original=isClient && !Mirror.DfuDedicatedServerOptions.Requested &&
+                RemoteSpriteArtwork==RemoteSpriteArtworkMode.OriginalClass;
+            spriteMultiplayer.SetOwnVisualSettings(original?0UL:ownSpriteVisual,!original&&ownSpriteFace,
+                faceArchive,faceIndex,!original&&ownSpriteSkin,race,original?0u:ownMetalVisual,
+                original?0u:ownCustomSkinVisual);
+        }
+
         if (!force &&
             gender == lastAppliedGender &&
             faceIndex == lastAppliedFaceIndex &&
@@ -825,15 +910,64 @@ public class PlayerAssets : NetworkBehaviour
             value = (RemotePlayerAppearanceMode)Mathf.Clamp((int)value, 0, 2);
             if (RemoteAppearanceMode == value) return;
             paperdollPreference = value;
+            PlayerVisualOptions.ResetPaperdollShortcut();
             PlayerPrefs.SetInt(PaperdollPreferenceKey, (int)value);
             PlayerPrefs.Save();
         }
     }
 
+    // Independent of the paperdoll/hybrid display and temporary shortcut.
+    // Zero retains the current behavior for old installations.
+    const string RemoteSpriteArtworkKey="DFUCoop.RemoteSpriteArtwork";
+    public enum RemoteSpriteArtworkMode
+    {
+        ModdedCustom=0,
+        OriginalClass=1,
+        VanillaCustom=2,
+    }
+    static bool remoteArtworkLoaded;
+    static RemoteSpriteArtworkMode remoteArtwork;
+    public static RemoteSpriteArtworkMode RemoteSpriteArtwork
+    {
+        get
+        {
+            if(!remoteArtworkLoaded)
+            {
+                remoteArtwork=(RemoteSpriteArtworkMode)Mathf.Clamp(PlayerPrefs.GetInt(RemoteSpriteArtworkKey,0),0,2);
+                remoteArtworkLoaded=true;
+            }
+            return remoteArtwork;
+        }
+        set
+        {
+            value=(RemoteSpriteArtworkMode)Mathf.Clamp((int)value,0,2);
+            if(RemoteSpriteArtwork==value)return;
+            remoteArtwork=value;
+            PlayerPrefs.SetInt(RemoteSpriteArtworkKey,(int)value);
+            PlayerPrefs.Save();
+        }
+    }
+
+    // Modded custom replacement sprites always prefer direct GPU rendering.
+    // The retired DFUCoop.GpuReplacementSprites preference is intentionally
+    // ignored, including old installations that had explicitly selected CPU.
+    // Incompatible renderers retain their automatic CPU cache fallback.
+
+    public static RemotePlayerAppearanceMode EffectiveRemoteAppearanceMode
+    {
+        get { return PlayerVisualOptions.PaperdollOverride ? RemotePlayerAppearanceMode.Paperdolls : RemoteAppearanceMode; }
+    }
+
+    // Receive current equipment even in sprite mode if the shortcut is enabled.
+    static bool WantsPaperdollSnapshots
+    {
+        get { return UseRemotePaperdolls || PlayerVisualOptions.PaperdollShortcutMode != 0; }
+    }
+
     // Both paperdoll modes use the existing appearance subscription and cache.
     public static bool UseRemotePaperdolls
     {
-        get { return RemoteAppearanceMode != RemotePlayerAppearanceMode.AnimatedSprites; }
+        get { return EffectiveRemoteAppearanceMode != RemotePlayerAppearanceMode.AnimatedSprites; }
         set
         {
             RemoteAppearanceMode = value ? RemotePlayerAppearanceMode.Paperdolls :
@@ -1160,10 +1294,10 @@ public class PlayerAssets : NetworkBehaviour
     {
         if (!NetworkClient.active || !isLocalPlayer || netId == 0)
             return;
-        if (!sentPaperdollInterest || lastPaperdollInterestSent != UseRemotePaperdolls)
+        if (!sentPaperdollInterest || lastPaperdollInterestSent != WantsPaperdollSnapshots)
         {
             sentPaperdollInterest = true;
-            lastPaperdollInterestSent = UseRemotePaperdolls;
+            lastPaperdollInterestSent = WantsPaperdollSnapshots;
             CmdSetPaperdollInterest(lastPaperdollInterestSent);
         }
 
@@ -1240,7 +1374,7 @@ public class PlayerAssets : NetworkBehaviour
     [TargetRpc]
     void TargetReceivePaperdollAppearance(NetworkConnection target, uint subjectId, string json)
     {
-        if (!UseRemotePaperdolls || subjectId == 0 || string.IsNullOrEmpty(json) ||
+        if (!WantsPaperdollSnapshots || subjectId == 0 || string.IsNullOrEmpty(json) ||
             json.Length > MaxSnapshotCharacters)
             return;
         PaperdollVisualSnapshot snapshot;
@@ -1303,7 +1437,7 @@ public class PlayerAssets : NetworkBehaviour
             nextRemotePaperdollCheck = Time.unscaledTime + 0.15f;
             BuildRemotePaperdoll(snapshot);
         }
-        if (RemoteAppearanceMode == RemotePlayerAppearanceMode.Hybrid)
+        if (EffectiveRemoteAppearanceMode == RemotePlayerAppearanceMode.Hybrid)
             show = show && IsHybridPaperdollFacingViewer();
         else
             hybridFrontPaperdoll = false;
@@ -1380,7 +1514,7 @@ public class PlayerAssets : NetworkBehaviour
         if (direction.sqrMagnitude < 0.001f) return;
         // Hybrid's front artwork always faces the viewer, like the class sprite
         // it replaces. Preserve the user's full-paperdoll turn setting separately.
-        int turnMode = RemoteAppearanceMode == RemotePlayerAppearanceMode.Hybrid
+        int turnMode = EffectiveRemoteAppearanceMode == RemotePlayerAppearanceMode.Hybrid
             ? 0 : RemotePaperdollTurnMode;
         Quaternion facing;
         if (turnMode == 0)
@@ -1701,6 +1835,7 @@ public class PlayerAssets : NetworkBehaviour
 
     void OnDestroy()
     {
+        if (isLocalPlayer) PlayerVisualOptions.ResetPaperdollShortcut();
         ReleasePaperdollPresentation();
         if (netId != 0 && NetworkClient.active)
         {
@@ -1713,3 +1848,434 @@ public class PlayerAssets : NetworkBehaviour
 
 }
 
+
+// Client-side preferences and bounded cosmetic wire format.
+// A family of zero retains the normal class sprite (including Thief fallback).
+public static class PlayerVisualOptions
+{
+    static readonly MobileTypes[] families = {
+        MobileTypes.Spellsword, MobileTypes.Sorcerer, MobileTypes.Rogue,
+        MobileTypes.Archer, MobileTypes.Thief, MobileTypes.Mage,
+        MobileTypes.Warrior, MobileTypes.Battlemage
+    };
+    public static readonly string[] FamilyNames = {
+        "Spellsword", "Sorcerer", "Rogue", "Archer", "Thief", "Mage", "Warrior", "Battlemage"
+    };
+    static bool loaded;
+    static bool custom;
+    static bool characterFace;
+    static int skinMode;
+    static Color customSkinColor=new Color32(186,134,91,255);
+    static float customSkinStrength=1f;
+    static bool hasCustomSkin;
+    static int family = 4, shortcutMode = 2;
+    static readonly bool[] dyeEnabled = new bool[3];
+    static readonly float[] dyeStrength = { 1f, 1f, 1f };
+    static readonly Color[] dyeColor = { new Color32(101,137,60,255), new Color32(62,124,124,255), new Color32(160,166,178,255) };
+    static KeyCode shortcutKey = KeyCode.K;
+    static bool shortcutHeld, shortcutToggled, awaitRelease;
+    static Wenzil.Console.ConsoleController console;
+    static float consoleRetryAt;
+    const string Prefix = "DFUCoop.PlayerVisual.";
+
+    static void Load()
+    {
+        if (loaded) return;
+        loaded = true;
+        custom = PlayerPrefs.GetInt(Prefix + "Custom", 0) != 0;
+        characterFace = PlayerPrefs.GetInt(Prefix + "CharacterFace", 0) != 0;
+        skinMode=Mathf.Clamp(PlayerPrefs.GetInt(Prefix+"CharacterSkinMode",
+            PlayerPrefs.GetInt(Prefix+"BarbarianCharacterSkin",0)!=0 ? 1:0),0,2);
+        int srgb=PlayerPrefs.GetInt(Prefix+"CustomSkinRGB",0xba865b);
+        customSkinColor=new Color32((byte)(srgb>>16),(byte)(srgb>>8),(byte)srgb,255);
+        customSkinStrength=Mathf.Clamp01(PlayerPrefs.GetFloat(Prefix+"CustomSkinStrength",1f));
+        hasCustomSkin=PlayerPrefs.GetInt(Prefix+"HasCustomSkin",0)!=0;
+        family = Mathf.Clamp(PlayerPrefs.GetInt(Prefix + "Family", 4), 0, families.Length - 1);
+        // Old whole-sprite tint settings deliberately do not carry over.
+        for (int i = 0; i < 3; i++)
+        {
+            dyeEnabled[i] = PlayerPrefs.GetInt(Prefix + "DyeEnabled" + i, 0) != 0;
+            dyeStrength[i] = Mathf.Clamp01(PlayerPrefs.GetFloat(Prefix + "DyeStrength" + i, 1f));
+            Color32 defaultColor = dyeColor[i];
+            int rgb = PlayerPrefs.GetInt(Prefix + "DyeRGB" + i,
+                (defaultColor.r << 16) | (defaultColor.g << 8) | defaultColor.b);
+            dyeColor[i] = new Color32((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb, 255);
+        }
+        shortcutMode = Mathf.Clamp(PlayerPrefs.GetInt(Prefix + "ShortcutMode", 2), 0, 2);
+        KeyCode key = (KeyCode)PlayerPrefs.GetInt(Prefix + "ShortcutKey", (int)KeyCode.K);
+        if (AllowedKey(key)) shortcutKey = key;
+    }
+
+    static void Save()
+    {
+        PlayerPrefs.SetInt(Prefix + "Custom", custom ? 1 : 0);
+        PlayerPrefs.SetInt(Prefix + "CharacterFace", characterFace ? 1 : 0);
+        PlayerPrefs.SetInt(Prefix+"BarbarianCharacterSkin",skinMode!=0?1:0);
+        PlayerPrefs.SetInt(Prefix+"CharacterSkinMode",skinMode);
+        Color32 srgb=customSkinColor;
+        PlayerPrefs.SetInt(Prefix+"CustomSkinRGB",(srgb.r<<16)|(srgb.g<<8)|srgb.b);
+        PlayerPrefs.SetFloat(Prefix+"CustomSkinStrength",customSkinStrength);
+        PlayerPrefs.SetInt(Prefix+"HasCustomSkin",hasCustomSkin?1:0);
+        PlayerPrefs.SetInt(Prefix + "Family", family);
+        for (int i = 0; i < 3; i++)
+        {
+            PlayerPrefs.SetInt(Prefix + "DyeEnabled" + i, dyeEnabled[i] ? 1 : 0);
+            PlayerPrefs.SetFloat(Prefix + "DyeStrength" + i, dyeStrength[i]);
+            Color32 rgb = dyeColor[i];
+            PlayerPrefs.SetInt(Prefix + "DyeRGB" + i, (rgb.r << 16) | (rgb.g << 8) | rgb.b);
+        }
+        PlayerPrefs.SetInt(Prefix + "ShortcutMode", shortcutMode);
+        PlayerPrefs.SetInt(Prefix + "ShortcutKey", (int)shortcutKey);
+    }
+
+    // DFU does not save CharacterDocument.isCustom into PlayerEntity. Use the
+    // career name and, for same-name classes, the CLASS template's skill layout.
+    static DFCareer checkedCareer;
+    static string checkedCareerName;
+    static bool checkedCustomClass;
+    static bool HasCustomClass(PlayerEntity entity)
+    {
+        if (entity == null || entity.Career == null || string.IsNullOrEmpty(entity.Career.Name) ||
+            string.IsNullOrEmpty(entity.Name) || string.Equals(entity.Name, "Nameless", StringComparison.OrdinalIgnoreCase))
+            return false;
+        DFCareer career = entity.Career;
+        if (ReferenceEquals(checkedCareer, career) && checkedCareerName == career.Name)
+            return checkedCustomClass;
+        checkedCareer = career;
+        checkedCareerName = career.Name;
+        ClassCareers stockClass;
+        if (!Enum.TryParse(career.Name, true, out stockClass) ||
+            stockClass == ClassCareers.None || !Enum.IsDefined(typeof(ClassCareers), stockClass) ||
+            !string.Equals(stockClass.ToString(), career.Name, StringComparison.OrdinalIgnoreCase))
+            return checkedCustomClass = true;
+
+        // A custom class can have a vanilla name. Detect a different skill
+        // layout, without treating later stat/skill increases as a new class.
+        DFCareer reference = DaggerfallEntity.GetClassCareerTemplate(stockClass);
+        if (reference == null) return checkedCustomClass = false;
+        return checkedCustomClass =
+            career.PrimarySkill1 != reference.PrimarySkill1 || career.PrimarySkill2 != reference.PrimarySkill2 ||
+            career.PrimarySkill3 != reference.PrimarySkill3 || career.MajorSkill1 != reference.MajorSkill1 ||
+            career.MajorSkill2 != reference.MajorSkill2 || career.MajorSkill3 != reference.MajorSkill3 ||
+            career.MinorSkill1 != reference.MinorSkill1 || career.MinorSkill2 != reference.MinorSkill2 ||
+            career.MinorSkill3 != reference.MinorSkill3 || career.MinorSkill4 != reference.MinorSkill4 ||
+            career.MinorSkill5 != reference.MinorSkill5 || career.MinorSkill6 != reference.MinorSkill6 ||
+            career.HitPointsPerLevel != reference.HitPointsPerLevel;
+    }
+
+    static PlayerEntity LocalCharacter
+    {
+        get { return GameManager.HasInstance ? GameManager.Instance.PlayerEntity : null; }
+    }
+
+    public static bool IsCustomClass { get { return HasCustomClass(LocalCharacter); } }
+    static string CustomClassFamilyKey(PlayerEntity entity)
+    {
+        return Prefix + "ClassFamily." + entity.Name.Length + ":" + entity.Name + "." + entity.Career.Name;
+    }
+    public static int CustomClassFamily
+    {
+        get
+        {
+            PlayerEntity entity = LocalCharacter;
+            return HasCustomClass(entity) ?
+                Mathf.Clamp(PlayerPrefs.GetInt(CustomClassFamilyKey(entity), 4), 0, families.Length - 1) : 4;
+        }
+        set
+        {
+            PlayerEntity entity = LocalCharacter;
+            if (HasCustomClass(entity))
+                PlayerPrefs.SetInt(CustomClassFamilyKey(entity), Mathf.Clamp(value, 0, families.Length - 1));
+        }
+    }
+
+    public static bool UseCharacterSkin { get { Load(); return skinMode!=0; } set { SkinMode=value?1:0; } }
+    // 0 original, 1 race preset, 2 independently selected color/shade.
+    public static int SkinMode
+    {
+        get { Load(); return skinMode; }
+        set
+        {
+            Load();int next=Mathf.Clamp(value,0,2);
+            if(next==2 && !hasCustomSkin)
+            {
+                Color32? tone=PlayerSpriteSkin.RaceColor(PlayerSpriteSkin.LocalRace());
+                if(tone.HasValue)customSkinColor=tone.Value;
+                hasCustomSkin=true;
+            }
+            skinMode=next;Save();
+        }
+    }
+    public static Color DisplaySkinColor
+    {
+        get
+        {
+            Load();
+            Color32? tone=PlayerSpriteSkin.RaceColor(PlayerSpriteSkin.LocalRace());
+            return skinMode==1&&tone.HasValue?(Color)tone.Value:customSkinColor;
+        }
+    }
+    public static void ResetSkin()
+    {
+        Load();skinMode=0;customSkinColor=new Color32(186,134,91,255);customSkinStrength=1f;hasCustomSkin=false;Save();
+    }
+    // Flag 0x10 means custom. Low 4 bits strength, upper 24 bits RGB.
+    // A custom color at strength zero stays custom, not race preset.
+    public static uint PackedCustomSkinVisual
+    {
+        get
+        {
+            Load();if(skinMode!=2)return 0;
+            Color32 c=customSkinColor;
+            return ValidateCustomSkinVisual(0x10u|(uint)Mathf.RoundToInt(customSkinStrength*15f)|
+                ((uint)c.r<<8)|((uint)c.g<<16)|((uint)c.b<<24));
+        }
+    }
+    public static uint ValidateCustomSkinVisual(uint value)
+    {return (value&0x10u)==0?0u:value&0xffffff1fu;}
+    public static Color32 VisualSkinColor(uint value)
+    {return new Color32((byte)(value>>8),(byte)(value>>16),(byte)(value>>24),255);}
+    public static float VisualSkinStrength(uint value){return (value&15u)/15f;}
+    public static bool UseCharacterFace { get { Load(); return characterFace; } set { Load(); characterFace=value; Save(); } }
+    public static bool UseCustomSprite { get { Load(); return custom; } set { Load(); custom = value; Save(); } }
+    public static int Family { get { Load(); return family; } set { Load(); family = Mathf.Clamp(value, 0, families.Length - 1); Save(); } }
+    // 0 = actual character gender; 1 = male artwork; 2 = female artwork.
+    // Manual artwork gender is per character, not global. All new keys
+    // begin in Character mode. Do not copy the old global override to new
+    // characters. Save slots of the same named character share the choice.
+    static string CharacterGenderKey(PlayerEntity entity)
+    {
+        if(entity==null||entity.Career==null||entity.BirthRaceTemplate==null||
+            string.IsNullOrEmpty(entity.Name)||string.IsNullOrEmpty(entity.Career.Name)||
+            string.Equals(entity.Name,"Nameless",StringComparison.OrdinalIgnoreCase))return null;
+        return Prefix+"GenderByCharacter."+entity.Name.Length+":"+entity.Name+"."+
+            entity.Career.Name.Length+":"+entity.Career.Name+"."+(int)entity.Gender+"."+
+            (int)entity.BirthRaceTemplate.ID;
+    }
+    public static int GenderMode
+    {
+        get
+        {
+            Load();
+            string key=CharacterGenderKey(LocalCharacter);
+            return key==null?0:Mathf.Clamp(PlayerPrefs.GetInt(key,0),0,2);
+        }
+        set
+        {
+            Load();
+            string key=CharacterGenderKey(LocalCharacter);
+            if(key==null)return;
+            PlayerPrefs.SetInt(key,Mathf.Clamp(value,0,2));
+            PlayerPrefs.Save();
+        }
+    }
+    public static bool DyeEnabled(int group) { Load(); return group==3 ? skinMode!=0 : dyeEnabled[group]; }
+    public static float DyeStrength(int group) { Load(); return group==3 ? (skinMode==2?customSkinStrength:1f) : dyeStrength[group]; }
+    public static Color DyeColor(int group) { Load(); return group==3?DisplaySkinColor:dyeColor[group]; }
+    public static void SetDyeEnabled(int group, bool enabled) { Load(); if(group==3){SkinMode=enabled?2:0;return;} dyeEnabled[group] = enabled; Save(); }
+    public static void SetDyeStrength(int group, float value)
+    { Load();
+      float strength=Mathf.RoundToInt(Mathf.Clamp01(value)*15f)/15f;
+      if(group==3) { if(skinMode!=2)customSkinColor=DisplaySkinColor;skinMode=2;customSkinStrength=strength;hasCustomSkin=true;Save();return; }
+      dyeStrength[group]=strength;Save();
+    }
+    public static void SetDyeColor(int group, Color value)
+    {
+        Load();
+        if(group==3)
+        {
+            customSkinColor=new Color(Mathf.Clamp01(value.r),Mathf.Clamp01(value.g),Mathf.Clamp01(value.b),1f);
+            skinMode=2;hasCustomSkin=true;Save();return;
+        }
+        dyeColor[group] = new Color(Mathf.Clamp01(value.r), Mathf.Clamp01(value.g), Mathf.Clamp01(value.b), 1f);
+        dyeEnabled[group] = true; Save();
+    }
+    public static void ResetDyes()
+    {
+        Load();
+        dyeEnabled[0] = dyeEnabled[1] = dyeEnabled[2] = false;
+        dyeStrength[0] = dyeStrength[1] = dyeStrength[2] = 1f;
+        dyeColor[0] = new Color32(101,137,60,255);
+        dyeColor[1] = new Color32(62,124,124,255);
+        dyeColor[2] = new Color32(160,166,178,255);
+        Save();
+    }
+    public static int PaperdollShortcutMode
+    {
+        get { Load(); return shortcutMode; }
+        set { Load(); shortcutMode = Mathf.Clamp(value, 0, 2); ResetPaperdollShortcut(); Save(); }
+    }
+    public static KeyCode PaperdollShortcutKey
+    {
+        get { Load(); return shortcutKey; }
+        set { Load(); if (!AllowedKey(value)) return; shortcutKey = value; ResetPaperdollShortcut(); Save(); }
+    }
+
+    public static MobileTypes TypeForFamily(int index) { return families[Mathf.Clamp(index, 0, families.Length - 1)]; }
+    public static int FamilyCount { get { return families.Length; } }
+    public static int PreviewGender
+    {
+        get
+        {
+            Load();
+            int mode=GenderMode;
+            if (mode != 0) return mode - 1;
+            return GameManager.HasInstance && GameManager.Instance.PlayerEntity != null &&
+                GameManager.Instance.PlayerEntity.Gender == Genders.Female ? 1 : 0;
+        }
+    }
+
+    // 0-3 family (1..8), 4-5 art gender, 6-7 dye flags,
+    // 8-31 green RGB, 32-55 teal RGB, 56-59/60-63 strengths.
+    // Inactive channels are canonicalized to zero. Same cosmetic SyncVar.
+    public static ulong PackedVisual
+    {
+        get
+        {
+            Load();
+            // Class mode uses the original class lookup for predefined classes.
+            // Custom careers can choose a separate family with actual gender,
+            // no tint; the default is the same Thief artwork as before.
+            if (!custom) return IsCustomClass ? (ulong)(CustomClassFamily + 1) : 0UL;
+            ulong result = (ulong)(family + 1) | ((ulong)GenderMode << 4);
+            for (int i = 0; i < 2; i++)
+            {
+                if (!dyeEnabled[i]) continue;
+                Color32 rgb = dyeColor[i];
+                int shift = 8 + 24 * i;
+                result |= (1UL << (6 + i)) | ((ulong)rgb.r << shift) |
+                    ((ulong)rgb.g << (shift + 8)) | ((ulong)rgb.b << (shift + 16)) |
+                    ((ulong)Mathf.RoundToInt(dyeStrength[i] * 15f) << (56 + 4 * i));
+            }
+            return ValidateVisual(result);
+        }
+    }
+
+    // Independent metal channel, keeping the previous two-color wire
+    // format unchanged. Low 4 bits strength; next 4 reserved; upper RGB.
+    public static uint PackedMetalVisual
+    {
+        get
+        {
+            Load();
+            if(!custom || !dyeEnabled[2])return 0;
+            Color32 rgb=dyeColor[2];
+            uint strength=(uint)Mathf.RoundToInt(dyeStrength[2]*15f);
+            return ValidateMetalVisual(strength|((uint)rgb.r<<8)|((uint)rgb.g<<16)|((uint)rgb.b<<24));
+        }
+    }
+    public static uint ValidateMetalVisual(uint value)
+    { return (value&15u)==0 ? 0u : value&0xffffff0fu; }
+    public static Color32 VisualMetalColor(uint value)
+    { return new Color32((byte)(value>>8),(byte)(value>>16),(byte)(value>>24),255); }
+    public static float VisualMetalStrength(uint value){return (value&15u)/15f;}
+
+    public static ulong ValidateVisual(ulong value)
+    {
+        int f = (int)(value & 15UL), g = (int)((value >> 4) & 3UL);
+        if (f < 1 || f > families.Length || g > 2) return 0;
+        for (int i = 0; i < 2; i++)
+            if (!VisualDyeEnabled(value, i))
+                value &= ~((1UL << (6 + i)) | (0xffffffUL << (8 + 24 * i)) | (15UL << (56 + 4 * i)));
+        return value;
+    }
+    public static int VisualFamily(ulong value) { return (int)(value & 15UL); }
+    public static int VisualGender(ulong value, int actual)
+    {
+        int g = (int)((value >> 4) & 3UL);
+        return g == 0 ? actual : g - 1;
+    }
+    public static bool VisualDyeEnabled(ulong value, int group)
+    {
+        return VisualFamily(value) != 0 && (value & (1UL << (6 + group))) != 0 &&
+            ((value >> (56 + 4 * group)) & 15UL) != 0;
+    }
+    public static bool HasAnyDye(ulong value) { return VisualDyeEnabled(value, 0) || VisualDyeEnabled(value, 1); }
+    public static Color VisualDyeColor(ulong value, int group)
+    {
+        int shift = 8 + 24 * group;
+        return new Color32((byte)(value >> shift), (byte)(value >> (shift+8)), (byte)(value >> (shift+16)), 255);
+    }
+    public static float VisualDyeStrength(ulong value, int group)
+    { return ((value >> (56 + 4 * group)) & 15UL) / 15f; }
+
+    public static bool PaperdollOverride { get { return shortcutHeld || shortcutToggled; } }
+    public static void ResetPaperdollShortcut()
+    {
+        shortcutHeld = false;
+        shortcutToggled = false;
+        awaitRelease = true;
+    }
+
+    public static bool AllowedKey(KeyCode key)
+    {
+        int k = (int)key;
+        return (k >= (int)KeyCode.A && k <= (int)KeyCode.Z) ||
+            (k >= (int)KeyCode.Alpha0 && k <= (int)KeyCode.Alpha9) ||
+            (k >= (int)KeyCode.F1 && k <= (int)KeyCode.F15) ||
+            (k >= (int)KeyCode.Keypad0 && k <= (int)KeyCode.Keypad9) ||
+            key == KeyCode.Comma || key == KeyCode.Period || key == KeyCode.Slash ||
+            key == KeyCode.Semicolon || key == KeyCode.Quote ||
+            key == KeyCode.LeftBracket || key == KeyCode.RightBracket ||
+            key == KeyCode.Minus || key == KeyCode.Equals || key == KeyCode.Backslash;
+    }
+    static readonly InputManager.Actions[] inputActions = (InputManager.Actions[])Enum.GetValues(typeof(InputManager.Actions));
+    public static string KeyConflict(KeyCode key)
+    {
+        if (key == KeyCode.F10 || key == KeyCode.F12 || key == KeyCode.F7) return "reserved shortcut";
+        if (!InputManager.HasInstance) return null;
+        foreach (var action in inputActions)
+        {
+            if (InputManager.Instance.GetBinding(action, true) == key ||
+                InputManager.Instance.GetBinding(action, false) == key)
+                return action.ToString();
+        }
+        return null;
+    }
+
+    static bool CanUseShortcut()
+    {
+        if (!Application.isFocused || !NetworkClient.active || !GameManager.HasInstance ||
+            !GameManager.Instance.IsPlayingGame() || GameManager.IsGamePaused ||
+            !InputManager.HasInstance || InputManager.Instance.IsPaused)
+            return false;
+        if (console == null && Time.unscaledTime >= consoleRetryAt)
+        {
+            consoleRetryAt = Time.unscaledTime + 2f;
+            console = UnityEngine.Object.FindObjectOfType<Wenzil.Console.ConsoleController>();
+        }
+        if (console != null && console.ui != null && console.ui.isConsoleOpen) return false;
+        if (DaggerfallUI.HasInstance && DaggerfallUI.Instance.UserInterfaceManager != null)
+        {
+            object top = DaggerfallUI.Instance.UserInterfaceManager.TopWindow;
+            object hud = DaggerfallUI.Instance.DaggerfallHUD;
+            if (top != null && !object.ReferenceEquals(top, hud)) return false;
+        }
+        return true;
+    }
+
+    public static void TickPaperdollShortcut()
+    {
+        Load();
+        if (shortcutMode == 0) { ResetPaperdollShortcut(); return; }
+        bool pressed = Input.GetKey(shortcutKey);
+        if (!CanUseShortcut())
+        {
+            shortcutHeld = false;
+            if (pressed) awaitRelease = true;
+            return;
+        }
+        if (awaitRelease)
+        {
+            if (!pressed) awaitRelease = false;
+            return;
+        }
+        if (!pressed) { shortcutHeld = false; return; }
+        if (Input.GetKeyDown(shortcutKey))
+        {
+            if (KeyConflict(shortcutKey) != null) { awaitRelease = true; return; }
+            if (shortcutMode == 1) shortcutHeld = true;
+            else shortcutToggled = !shortcutToggled;
+        }
+    }
+}

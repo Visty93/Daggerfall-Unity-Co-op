@@ -2447,6 +2447,7 @@ namespace DaggerfallWorkshop.Game.MagicAndEffects
             }
             DaggerfallEntityBehaviour victim = victimIdentity.GetComponent<DaggerfallEntityBehaviour>();
             if (victim == null || victim.Entity == null) return;
+            if (victim != entityBehaviour && !EnemyWorldPosition.CanInteract(gameObject, victim.gameObject)) return;
             TargetTypes kind = cast.Spell.Settings.TargetType;
             if (kind == TargetTypes.CasterOnly && victimIdentity != netIdentity) return;
             if (kind != TargetTypes.CasterOnly && victimIdentity == netIdentity) return;

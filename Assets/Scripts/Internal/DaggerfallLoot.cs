@@ -150,8 +150,13 @@ namespace DaggerfallWorkshop
         public void StockShopShelf(PlayerGPS.DiscoveredBuilding buildingData)
         {
             stockedDate = CreateStockedDate(DaggerfallUnity.Instance.WorldTime.Now);
-            items.Clear();
+            GenerateShopStock(buildingData, items, false);
+        }
 
+        // The multiplayer shop uses an independent collection, never the saved vanilla shelf.
+        public void GenerateShopStock(PlayerGPS.DiscoveredBuilding buildingData, ItemCollection items, bool bothClothing)
+        {
+            items.Clear();
             DFLocation.BuildingTypes buildingType = buildingData.buildingType;
             int shopQuality = buildingData.quality;
             Game.Entity.PlayerEntity playerEntity = GameManager.Instance.PlayerEntity;
@@ -193,11 +198,14 @@ namespace DaggerfallWorkshop
             {
                 ItemGroups itemGroup = (ItemGroups)itemGroups[i];
                 int chanceMod = itemGroups[i + 1];
-                if (itemGroup == ItemGroups.MensClothing && playerEntity.Gender == Game.Entity.Genders.Female)
-                    itemGroup = ItemGroups.WomensClothing;
-                if (itemGroup == ItemGroups.WomensClothing && playerEntity.Gender == Game.Entity.Genders.Male)
-                    itemGroup = ItemGroups.MensClothing;
-
+                bool clothing = itemGroup == ItemGroups.MensClothing || itemGroup == ItemGroups.WomensClothing;
+                if (clothing && !bothClothing)
+                    itemGroup = playerEntity.Gender == Game.Entity.Genders.Female ? ItemGroups.WomensClothing : ItemGroups.MensClothing;
+                // Expand each vanilla clothing-table roll to both genders; all non-clothing rolls occur only once.
+                int passes = clothing && bothClothing ? 2 : 1;
+                for (int pass = 0; pass < passes; pass++)
+                {
+                if (passes == 2) itemGroup = pass == 0 ? ItemGroups.MensClothing : ItemGroups.WomensClothing;
                 if (itemGroup != ItemGroups.Furniture && itemGroup != ItemGroups.UselessItems1)
                 {
                     if (itemGroup == ItemGroups.Books)
@@ -281,6 +289,7 @@ namespace DaggerfallWorkshop
                         }
                     }
                 }
+                } // clothing passes
             }
         }
 

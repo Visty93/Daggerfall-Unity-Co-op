@@ -6,6 +6,12 @@ using DaggerfallWorkshop.Game.UserInterface;
 using DaggerfallWorkshop.Game.UserInterfaceWindows;
 using UnityEngine.UI;
 using Mirror;
+using DaggerfallWorkshop;
+using DaggerfallConnect.Arena2;
+using DaggerfallWorkshop.Utility;
+using DaggerfallWorkshop.Utility.AssetInjection;
+using UnityEngine.EventSystems;
+using DaggerfallWorkshop.Game.Utility.ModSupport;
 
 public class HudMultiplayer : MonoBehaviour
 {
@@ -40,13 +46,57 @@ public class HudMultiplayer : MonoBehaviour
     readonly List<GameObject> propertyPermissionRows=new List<GameObject>();
     readonly List<uint> propertyPermissionBits=new List<uint>();
     readonly List<GameObject> propertyPermissionButtons=new List<GameObject>();
-    GameObject paperdollDisplayButton;
+    GameObject paperdollDisplayButton, ownAppearanceLauncher;
     GameObject paperdollSettingsPanel;
-    GameObject paperdollModeButton;
+    GameObject paperdollModeButton, remoteSpriteArtworkButton;
+    Text remoteSpriteArtworkDescription;
     GameObject paperdollTurnButton;
     GameObject paperdollBobButton;
     GameObject paperdollAttackButton;
     GameObject directionArrowButton;
+    GameObject paperdollShortcutModeButton, paperdollShortcutKeyButton;
+    GameObject ownSpriteModeButton, ownSpriteGalleryPanel, ownFaceButton, ownSkinButton, galleryBackButton;
+    readonly GameObject[] gallerySkinModeButtons = new GameObject[3];
+    RawImage galleryHeadPreview;
+    Text galleryHeadCaption, galleryFaceDescription, gallerySkinDescription;
+    int galleryReturnClothGroup;
+    const float OwnAppearanceWidth = 760f;
+    const float OwnAppearanceFullHeight = 720f;
+    bool capturingPaperdollShortcut;
+    string shortcutCaptureNotice;
+    readonly List<RawImage> ownSpritePreviews = new List<RawImage>();
+    readonly List<UnityEngine.UI.Image> ownSpriteCardBackgrounds = new List<UnityEngine.UI.Image>();
+    readonly List<Text> ownSpriteCardLabels = new List<Text>();
+    readonly Dictionary<int, Texture2D> ownSpritePreviewCache = new Dictionary<int, Texture2D>();
+    readonly List<Texture2D> ownedSpritePreviewTextures = new List<Texture2D>();
+    int galleryPreviewGender = -1;
+    GameObject galleryGenderButton, galleryTintButton, galleryResetColorButton, galleryDyeGroupButton, gallerySecondDyeGroupButton, galleryMetalDyeGroupButton;
+    readonly List<GameObject> galleryPresetButtons = new List<GameObject>();
+    readonly List<GameObject> galleryMetalPresetButtons=new List<GameObject>();
+    readonly HashSet<int> importedSpritePreviews = new HashSet<int>();
+    readonly Dictionary<int, PlayerSpriteDye.Mask> previewDyeMasks = new Dictionary<int, PlayerSpriteDye.Mask>();
+    readonly Dictionary<int, Texture2D> dyedSpritePreviews = new Dictionary<int, Texture2D>();
+    ulong galleryLastDyeVisual = ulong.MaxValue;
+    uint galleryLastMetalVisual=uint.MaxValue;
+    bool galleryLastFaceEnabled;
+    bool gallerySkinEnabled;
+    int gallerySkinRace=-1;
+    string galleryFaceArchive;
+    int galleryFaceIndex=-1;
+    PlayerSpriteFace.Portrait galleryPortrait, galleryStockPortrait;
+    readonly PlayerSpriteImportedMasks galleryImportedMasks = new PlayerSpriteImportedMasks();
+    int galleryDyeGroup;
+    UnityEngine.UI.Image galleryDyeSwatch;
+    Text galleryHeading;
+    bool galleryClassMode, gallerySkinOnly;
+    Text galleryDescription;
+    uint galleryLastCustomSkinVisual=uint.MaxValue;
+    RawImage galleryColorWheel;
+    RectTransform galleryWheelIndicator;
+    Texture2D galleryWheelTexture;
+    UnityEngine.UI.Slider galleryTintValueSlider, galleryTintStrengthSlider;
+    Text galleryTintInfo, galleryValueInfo, galleryStrengthInfo;
+    bool updatingGalleryControls;
     // Host-controlled DEFAULT for future parties. Live party policies are only edited
     // in the Party window by its current leader, never from this menu.
     GameObject hostQuestDefaultsLauncher;
@@ -230,8 +280,8 @@ public class HudMultiplayer : MonoBehaviour
         float canvasScale = Mathf.Max(0.01f, canvas.scaleFactor);
         float availableWidth = Mathf.Min(canvasRect.rect.width, Screen.width / canvasScale);
         float availableHeight = Mathf.Min(canvasRect.rect.height, Screen.height / canvasScale);
-        const float commonWidth = 620f;
-        const float commonHeight = 690f;
+        float commonWidth = Mathf.Max(620f, width);
+        float commonHeight = Mathf.Max(690f, height);
         float uniformScale = Mathf.Min(1f, Mathf.Min(
             Mathf.Max(0.1f, availableWidth - 28f) / commonWidth,
             Mathf.Max(0.1f, availableHeight - 40f) / commonHeight));
@@ -253,7 +303,10 @@ public class HudMultiplayer : MonoBehaviour
         else if (propertyPermissionsPanel != null && propertyPermissionsPanel.activeSelf)
             ScaleOptionsPage(propertyPermissionsPanel, 560f, 500f);
         else if (paperdollSettingsPanel != null && paperdollSettingsPanel.activeSelf)
-            ScaleOptionsPage(paperdollSettingsPanel, 510f, 500f);
+            ScaleOptionsPage(paperdollSettingsPanel, 550f, 680f);
+        else if (ownSpriteGalleryPanel != null && ownSpriteGalleryPanel.activeSelf)
+            ScaleOptionsPage(ownSpriteGalleryPanel, OwnAppearanceWidth,
+                ownSpriteGalleryPanel.GetComponent<RectTransform>().sizeDelta.y);
         else if (respawnSettingsPanel != null && respawnSettingsPanel.activeSelf)
             ScaleOptionsPage(respawnSettingsPanel, 590f, 535f);
         else if (advancedRespawnSettingsPanel != null && advancedRespawnSettingsPanel.activeSelf)
@@ -382,7 +435,8 @@ public class HudMultiplayer : MonoBehaviour
         // Keep the host-settings launcher and player-local appearance launcher at
         // top level, with the prefab's existing Back button below them.
         if (paperdollDisplayButton != null) paperdollDisplayButton.transform.SetSiblingIndex(0);
-        if (hostQuestDefaultsLauncher != null) hostQuestDefaultsLauncher.transform.SetSiblingIndex(1);
+        if (ownAppearanceLauncher != null) ownAppearanceLauncher.transform.SetSiblingIndex(1);
+        if (hostQuestDefaultsLauncher != null) hostQuestDefaultsLauncher.transform.SetSiblingIndex(2);
         RefreshGeneralHostSettings();
         RefreshHostQuestDefaultsSetting();
         RefreshHostModMatching();
@@ -1097,66 +1151,89 @@ public class HudMultiplayer : MonoBehaviour
 
         Transform parent = existingOptionsPanel.transform;
         paperdollDisplayButton = Instantiate(options, parent);
-        paperdollDisplayButton.name = "Player appearance settings";
-        paperdollDisplayButton.transform.SetSiblingIndex(Mathf.Max(0, parent.childCount - 2));
-        RectTransform launcherRect = paperdollDisplayButton.GetComponent<RectTransform>();
-        if (launcherRect != null) launcherRect.sizeDelta = new Vector2(220, 40);
+        paperdollDisplayButton.name = "Other players appearance launcher";
+        paperdollDisplayButton.GetComponent<RectTransform>().sizeDelta = new Vector2(220, 40);
         var launcherButton = paperdollDisplayButton.GetComponent<UnityEngine.UI.Button>();
-        if (launcherButton != null)
-        {
-            launcherButton.onClick = new UnityEngine.UI.Button.ButtonClickedEvent();
-            launcherButton.onClick.AddListener(OpenPaperdollSettings);
-        }
-        SetButtonText(paperdollDisplayButton, "Player appearance...");
+        launcherButton.onClick = new UnityEngine.UI.Button.ButtonClickedEvent();
+        launcherButton.onClick.AddListener(OpenPaperdollSettings);
+        SetButtonText(paperdollDisplayButton, "Other players...");
         paperdollDisplayButton.SetActive(true);
 
-        RectTransform panel = SettingsRect("Player appearance panel", canvas.transform,
-            new Vector2(510, 500), Vector2.zero);
-        panel.anchorMin = panel.anchorMax = panel.pivot = new Vector2(0.5f, 0.5f);
-        panel.gameObject.AddComponent<UnityEngine.UI.Image>().color = new Color(0.08f, 0.08f, 0.08f, 0.98f);
+        ownAppearanceLauncher = Instantiate(options, parent);
+        ownAppearanceLauncher.name = "Your character appearance launcher";
+        ownAppearanceLauncher.GetComponent<RectTransform>().sizeDelta = new Vector2(220, 40);
+        var ownLauncherButton = ownAppearanceLauncher.GetComponent<UnityEngine.UI.Button>();
+        ownLauncherButton.onClick = new UnityEngine.UI.Button.ButtonClickedEvent();
+        ownLauncherButton.onClick.AddListener(OpenOwnSpriteGallery);
+        SetButtonText(ownAppearanceLauncher, "Your character...");
+        ownAppearanceLauncher.SetActive(true);
+
+        RectTransform panel = CreateOptionsPage("Other players appearance panel", "Other players", 550, 679);
         paperdollSettingsPanel = panel.gameObject;
-        SettingsText(panel, "Player appearance", new Vector2(450, 34),
-            new Vector2(0, -16), 24);
-        SettingsText(panel, "Local preference - each player can choose independently",
-            new Vector2(450, 25), new Vector2(0, -54), 15);
+        SettingsText(panel, "These settings change how you see other players, not how they see you.",
+            new Vector2(490, 38), new Vector2(0, -52), 15);
 
         paperdollModeButton = CreateAppearanceOptionButton(panel, "Appearance mode",
-            "Others: Animated sprites", -92f, () =>
+            "Display: Animated sprites", -94f, () =>
             {
                 PlayerAssets.RemoteAppearanceMode = (PlayerAssets.RemotePlayerAppearanceMode)
                     (((int)PlayerAssets.RemoteAppearanceMode + 1) % 3);
                 RefreshPaperdollDisplaySetting();
             });
-        paperdollTurnButton = CreateAppearanceOptionButton(panel, "Paperdoll facing mode",
-            "Paperdoll turn: Camera", -156f, () =>
+        remoteSpriteArtworkButton=CreateAppearanceOptionButton(panel,"Other player sprite artwork",
+            "Sprites: Modded custom",-146f,() =>
             {
-                PlayerAssets.RemotePaperdollTurnMode = (PlayerAssets.RemotePaperdollTurnMode + 1) % 3;
+                PlayerAssets.RemoteSpriteArtwork=(PlayerAssets.RemoteSpriteArtworkMode)
+                    (((int)PlayerAssets.RemoteSpriteArtwork+1)%3);
                 RefreshPaperdollDisplaySetting();
             });
-        paperdollBobButton = CreateAppearanceOptionButton(panel, "Paperdoll bob mode",
-            "Paperdoll bob: On", -220f, () =>
-            {
-                PlayerAssets.RemotePaperdollBobEnabled = !PlayerAssets.RemotePaperdollBobEnabled;
-                RefreshPaperdollDisplaySetting();
-            });
-        paperdollAttackButton = CreateAppearanceOptionButton(panel, "Paperdoll attack motion",
-            "Paperdoll attacks: Off", -284f, () =>
-            {
-                PlayerAssets.RemotePaperdollAttacksEnabled = !PlayerAssets.RemotePaperdollAttacksEnabled;
-                RefreshPaperdollDisplaySetting();
-            });
+        remoteSpriteArtworkDescription=SettingsText(panel,"",
+            new Vector2(490,46),new Vector2(0,-201),15);
         directionArrowButton = CreateAppearanceOptionButton(panel, "Direction arrow placement",
-            "Direction arrow: Off", -348f, () =>
+            "Direction arrow: Off", -248f, () =>
             {
                 RemotePlayerDirectionArrow.Placement = (RemotePlayerDirectionArrow.ArrowPlacement)
                     (((int)RemotePlayerDirectionArrow.Placement + 1) % 3);
                 RefreshPaperdollDisplaySetting();
             });
+        SettingsText(panel, "Paperdolls", new Vector2(345, 26), new Vector2(0, -300), 17);
+        paperdollTurnButton = CreateAppearanceOptionButton(panel, "Paperdoll facing mode",
+            "Paperdoll turn: Camera", -330f, () =>
+            {
+                PlayerAssets.RemotePaperdollTurnMode = (PlayerAssets.RemotePaperdollTurnMode + 1) % 3;
+                RefreshPaperdollDisplaySetting();
+            });
+        paperdollBobButton = CreateAppearanceOptionButton(panel, "Paperdoll bob mode",
+            "Paperdoll bob: On", -379f, () =>
+            {
+                PlayerAssets.RemotePaperdollBobEnabled = !PlayerAssets.RemotePaperdollBobEnabled;
+                RefreshPaperdollDisplaySetting();
+            });
+        paperdollAttackButton = CreateAppearanceOptionButton(panel, "Paperdoll attack motion",
+            "Paperdoll attacks: Off", -428f, () =>
+            {
+                PlayerAssets.RemotePaperdollAttacksEnabled = !PlayerAssets.RemotePaperdollAttacksEnabled;
+                RefreshPaperdollDisplaySetting();
+            });
+        SettingsText(panel, "Paperdoll shortcut", new Vector2(345, 26), new Vector2(0, -480), 17);
+        paperdollShortcutModeButton = CreateAppearanceOptionButton(panel, "Paperdoll shortcut mode",
+            "Paperdoll shortcut: Toggle", -509f, () =>
+            {
+                PlayerVisualOptions.PaperdollShortcutMode = (PlayerVisualOptions.PaperdollShortcutMode + 1) % 3;
+                RefreshPaperdollDisplaySetting();
+            });
+        paperdollShortcutKeyButton = CreateAppearanceOptionButton(panel, "Rebind paperdoll shortcut",
+            "Paperdoll key: K", -558f, () =>
+            {
+                capturingPaperdollShortcut = !capturingPaperdollShortcut;
+                shortcutCaptureNotice = null;
+                RefreshPaperdollDisplaySetting();
+            });
         GameObject back = CreateAppearanceOptionButton(panel, "Back to multiplayer options",
-            "Back", -420f, ClosePaperdollSettings);
-        RectTransform backRect = back != null ? back.GetComponent<RectTransform>() : null;
-        if (backRect != null) backRect.sizeDelta = new Vector2(150, 40);
+            "Back", -622f, ClosePaperdollSettings);
+        back.GetComponent<RectTransform>().sizeDelta = new Vector2(150, 40);
         paperdollSettingsPanel.SetActive(false);
+        BuildOwnSpriteGallery();
         RefreshPaperdollDisplaySetting();
     }
 
@@ -1188,15 +1265,22 @@ public class HudMultiplayer : MonoBehaviour
     void OpenPaperdollSettings()
     {
         if (paperdollSettingsPanel == null || existingOptionsPanel == null) return;
+        capturingPaperdollShortcut = false;
+        shortcutCaptureNotice = null;
         RefreshPaperdollDisplaySetting();
         existingOptionsPanel.SetActive(false);
+        if (ownSpriteGalleryPanel != null) ownSpriteGalleryPanel.SetActive(false);
         paperdollSettingsPanel.SetActive(true);
         paperdollSettingsPanel.transform.SetAsLastSibling();
-        ScaleOptionsPage(paperdollSettingsPanel, 510, 500);
+        ScaleOptionsPage(paperdollSettingsPanel, 550, 680);
     }
 
     void ClosePaperdollSettings()
     {
+        capturingPaperdollShortcut = false;
+        shortcutCaptureNotice = null;
+        PlayerPrefs.Save();
+        if (ownSpriteGalleryPanel != null) ownSpriteGalleryPanel.SetActive(false);
         if (paperdollSettingsPanel != null) paperdollSettingsPanel.SetActive(false);
         if (existingOptionsPanel != null) existingOptionsPanel.SetActive(true);
         FitOptionsPanelToCanvas();
@@ -1211,6 +1295,7 @@ public class HudMultiplayer : MonoBehaviour
             (hostGeneralSettingsPanel != null && hostGeneralSettingsPanel.activeSelf) ||
             (hostServerRulesPanel != null && hostServerRulesPanel.activeSelf) ||
             (paperdollSettingsPanel != null && paperdollSettingsPanel.activeSelf) ||
+            (ownSpriteGalleryPanel != null && ownSpriteGalleryPanel.activeSelf) ||
             (propertyPermissionsPanel != null && propertyPermissionsPanel.activeSelf) ||
             (respawnSettingsPanel != null && respawnSettingsPanel.activeSelf) ||
             (advancedRespawnSettingsPanel != null && advancedRespawnSettingsPanel.activeSelf) ||
@@ -1220,6 +1305,10 @@ public class HudMultiplayer : MonoBehaviour
         if (hostGeneralSettingsPanel != null) hostGeneralSettingsPanel.SetActive(false);
         if (hostServerRulesPanel != null) hostServerRulesPanel.SetActive(false);
         if (paperdollSettingsPanel != null) paperdollSettingsPanel.SetActive(false);
+        if (ownSpriteGalleryPanel != null) ownSpriteGalleryPanel.SetActive(false);
+        capturingPaperdollShortcut = false;
+        shortcutCaptureNotice = null;
+        if (wasInSubmenu) PlayerPrefs.Save();
         if (propertyPermissionsPanel != null) propertyPermissionsPanel.SetActive(false);
         if (respawnSettingsPanel != null) respawnSettingsPanel.SetActive(false);
         if (advancedRespawnSettingsPanel != null) advancedRespawnSettingsPanel.SetActive(false);
@@ -1239,7 +1328,28 @@ public class HudMultiplayer : MonoBehaviour
                 case PlayerAssets.RemotePlayerAppearanceMode.Paperdolls: mode = "Paperdolls"; break;
                 case PlayerAssets.RemotePlayerAppearanceMode.Hybrid: mode = "Hybrid"; break;
             }
-            SetButtonText(paperdollModeButton, "Others: " + mode);
+            SetButtonText(paperdollModeButton, "Display: " + mode);
+        }
+        if(remoteSpriteArtworkButton!=null && remoteSpriteArtworkDescription!=null)
+        {
+            string label,description;
+            switch(PlayerAssets.RemoteSpriteArtwork)
+            {
+                case PlayerAssets.RemoteSpriteArtworkMode.OriginalClass:
+                    label="Original class";
+                    description="Show actual class art (Thief fallback for custom classes). Ignore custom sprite, colors, skin and face; local texture mods still apply.";
+                    break;
+                case PlayerAssets.RemoteSpriteArtworkMode.VanillaCustom:
+                    label="Vanilla custom";
+                    description="Use their chosen sprite, colors, skin and face on original game art instead of replacement textures, where the sprite renderer supports it.";
+                    break;
+                default:
+                    label="Modded custom";
+                    description="Use their chosen appearance with installed replacement textures. GPU rendering with automatic compatibility fallback. Default.";
+                    break;
+            }
+            SetButtonText(remoteSpriteArtworkButton,"Sprites: "+label);
+            remoteSpriteArtworkDescription.text=description;
         }
         if (paperdollTurnButton != null)
         {
@@ -1250,25 +1360,29 @@ public class HudMultiplayer : MonoBehaviour
                 case 2: facing = "Same face back"; break;
             }
             if (PlayerAssets.RemoteAppearanceMode == PlayerAssets.RemotePlayerAppearanceMode.Hybrid)
-                facing = "Front only";
+                facing = PlayerVisualOptions.PaperdollShortcutMode != 0 ? facing + " (key)" : "Front only";
             SetButtonText(paperdollTurnButton, "Paperdoll turn: " + facing);
             var button = paperdollTurnButton.GetComponent<UnityEngine.UI.Button>();
             if (button != null) button.interactable = PlayerAssets.RemoteAppearanceMode ==
-                PlayerAssets.RemotePlayerAppearanceMode.Paperdolls;
+                PlayerAssets.RemotePlayerAppearanceMode.Paperdolls || PlayerVisualOptions.PaperdollShortcutMode != 0;
         }
         if (paperdollBobButton != null)
         {
             SetButtonText(paperdollBobButton,
                 PlayerAssets.RemotePaperdollBobEnabled ? "Paperdoll bob: On" : "Paperdoll bob: Off");
             var button = paperdollBobButton.GetComponent<UnityEngine.UI.Button>();
-            if (button != null) button.interactable = PlayerAssets.UseRemotePaperdolls;
+            if (button != null) button.interactable =
+                PlayerAssets.RemoteAppearanceMode != PlayerAssets.RemotePlayerAppearanceMode.AnimatedSprites ||
+                PlayerVisualOptions.PaperdollShortcutMode != 0;
         }
         if (paperdollAttackButton != null)
         {
             SetButtonText(paperdollAttackButton,
                 PlayerAssets.RemotePaperdollAttacksEnabled ? "Paperdoll attacks: On" : "Paperdoll attacks: Off");
             var button = paperdollAttackButton.GetComponent<UnityEngine.UI.Button>();
-            if (button != null) button.interactable = PlayerAssets.UseRemotePaperdolls;
+            if (button != null) button.interactable =
+                PlayerAssets.RemoteAppearanceMode != PlayerAssets.RemotePlayerAppearanceMode.AnimatedSprites ||
+                PlayerVisualOptions.PaperdollShortcutMode != 0;
         }
         if (directionArrowButton != null)
         {
@@ -1280,6 +1394,726 @@ public class HudMultiplayer : MonoBehaviour
             }
             SetButtonText(directionArrowButton, "Direction arrow: " + placement);
         }
+        if (paperdollShortcutModeButton != null)
+        {
+            string mode = PlayerVisualOptions.PaperdollShortcutMode == 0 ? "Off" :
+                PlayerVisualOptions.PaperdollShortcutMode == 1 ? "Hold" : "Toggle";
+            SetButtonText(paperdollShortcutModeButton, "Paperdoll shortcut: " + mode);
+        }
+        if (paperdollShortcutKeyButton != null)
+        {
+            string label = capturingPaperdollShortcut ? "Press an unused keyboard key..." :
+                "Paperdoll key: " + PlayerVisualOptions.PaperdollShortcutKey;
+            if (!string.IsNullOrEmpty(shortcutCaptureNotice)) label = shortcutCaptureNotice;
+            SetButtonText(paperdollShortcutKeyButton, label);
+        }
+
+    }
+
+    // Poll during paused gameplay as a normal Unity Update so a short key press
+    // can't be missed by the slower menu refresh coroutine.
+    void Update()
+    {
+        if (!capturingPaperdollShortcut) return;
+        if (paperdollSettingsPanel == null || !paperdollSettingsPanel.activeInHierarchy ||
+            canvas == null || !canvas.enabled)
+        {
+            capturingPaperdollShortcut = false;
+            shortcutCaptureNotice = null;
+            return;
+        }
+        if (Input.GetKeyDown(KeyCode.Escape))
+        {
+            capturingPaperdollShortcut = false;
+            shortcutCaptureNotice = null;
+            RefreshPaperdollDisplaySetting();
+            return;
+        }
+        if (!Input.anyKeyDown) return;
+        foreach (KeyCode key in System.Enum.GetValues(typeof(KeyCode)))
+        {
+            if (!PlayerVisualOptions.AllowedKey(key) || !Input.GetKeyDown(key)) continue;
+            string conflict = PlayerVisualOptions.KeyConflict(key);
+            if (conflict != null)
+                shortcutCaptureNotice = key + " is used; try another key";
+            else
+            {
+                PlayerVisualOptions.PaperdollShortcutKey = key;
+                capturingPaperdollShortcut = false;
+                shortcutCaptureNotice = null;
+            }
+            RefreshPaperdollDisplaySetting();
+            return;
+        }
+    }
+
+    GameObject GalleryButton(Transform parent, string label, float x, float y, float width,
+        UnityEngine.Events.UnityAction click)
+    {
+        GameObject button = CreateAppearanceOptionButton(parent, label, label, y, click);
+        RectTransform rect = button.GetComponent<RectTransform>();
+        rect.anchoredPosition = new Vector2(x, y);
+        rect.sizeDelta = new Vector2(width, 42);
+        return button;
+    }
+
+    void BuildOwnSpriteGallery()
+    {
+        RectTransform panel = SettingsRect("Your character appearance", canvas.transform,
+            new Vector2(OwnAppearanceWidth, OwnAppearanceFullHeight), Vector2.zero);
+        panel.anchorMin = panel.anchorMax = panel.pivot = new Vector2(0.5f, 0.5f);
+        panel.gameObject.AddComponent<UnityEngine.UI.Image>().color = new Color(.08f,.08f,.08f,.98f);
+        ownSpriteGalleryPanel = panel.gameObject;
+        galleryHeading = SettingsText(panel, "Your character", new Vector2(700,35), new Vector2(0,-12), 24);
+        galleryDescription = SettingsText(panel, "Choose the sprite others see (your actual class and gear are unchanged).",
+            new Vector2(470,38),new Vector2(-125,-48),15);
+        ownSpriteModeButton = GalleryButton(panel, "Sprite: Class sprite", -245,-91,240, () =>
+        {
+            if (gallerySkinOnly) return;
+            PlayerVisualOptions.UseCustomSprite = !PlayerVisualOptions.UseCustomSprite;
+            galleryDyeGroup = 0;
+            RefreshOwnSpriteGallery();
+        });
+        galleryGenderButton = GalleryButton(panel, "Art gender: Character", -4,-91,220, () =>
+        {
+            PlayerVisualOptions.GenderMode = (PlayerVisualOptions.GenderMode + 1) % 3;
+            RefreshOwnSpriteGallery();
+        });
+        galleryHeadCaption = SettingsText(panel, "Face preview", new Vector2(220,25), new Vector2(250,-50), 16);
+        galleryHeadCaption.alignment = TextAnchor.MiddleCenter;
+        galleryHeadPreview = SettingsRect("Zoomed sprite head", panel,
+            new Vector2(130,115), new Vector2(250,-80)).gameObject.AddComponent<RawImage>();
+        galleryHeadPreview.raycastTarget = false;
+        ownFaceButton = GalleryButton(panel, "Face: Original", 250,-207,220, () =>
+        {
+            if (gallerySkinOnly) return;
+            PlayerVisualOptions.UseCharacterFace = !PlayerVisualOptions.UseCharacterFace;
+            RefreshOwnSpriteGallery();
+        });
+        galleryFaceDescription = SettingsText(panel, "", new Vector2(222,66), new Vector2(250,-251), 15);
+        gallerySkinDescription = SettingsText(panel, "", new Vector2(350,74), new Vector2(140,-255), 15);
+        ownSkinButton = GalleryButton(panel, "Skin color: Original...", 250,-326,220, OpenSkinColorGallery);
+
+        string[] skinModes = { "Original", "Character race", "Custom color" };
+        for (int i = 0; i < skinModes.Length; i++)
+        {
+            int mode = i;
+            gallerySkinModeButtons[i] = GalleryButton(panel, skinModes[i], 145,-92-i*53,340, () =>
+            {
+                if (!gallerySkinOnly) return;
+                PlayerVisualOptions.SkinMode = mode;
+                RefreshOwnSpriteGallery();
+            });
+        }
+
+        for (int i = 0; i < PlayerVisualOptions.FamilyCount; i++)
+        {
+            int index = i;
+            RectTransform card = SettingsRect("Sprite " + PlayerVisualOptions.FamilyNames[i], panel,
+                new Vector2(112,118), new Vector2(-300 + (i % 4) * 120, -140 - (i / 4) * 124));
+            var background = card.gameObject.AddComponent<UnityEngine.UI.Image>();
+            var button = card.gameObject.AddComponent<UnityEngine.UI.Button>();
+            button.targetGraphic = background;
+            button.onClick.AddListener(() =>
+            {
+                if (gallerySkinOnly || (galleryClassMode && !PlayerVisualOptions.IsCustomClass)) return;
+                if (galleryClassMode) PlayerVisualOptions.CustomClassFamily = index;
+                else PlayerVisualOptions.Family = index;
+                RefreshOwnSpriteGallery();
+            });
+            ownSpriteCardBackgrounds.Add(background);
+            var preview = SettingsRect("Front artwork",card,new Vector2(92,84), new Vector2(0,-5))
+                .gameObject.AddComponent<RawImage>();
+            preview.raycastTarget = false;
+            ownSpritePreviews.Add(preview);
+            Text label = SettingsText(card,PlayerVisualOptions.FamilyNames[i],
+                new Vector2(112,28),new Vector2(0,-89),15);
+            label.alignment = TextAnchor.MiddleCenter;
+            ownSpriteCardLabels.Add(label);
+        }
+
+        // The wheel edits either of the two cloth palette masks. Presets and
+        // independent brightness/strength controls include black/brown/white.
+        galleryColorWheel = SettingsRect("Hue and saturation wheel",panel,new Vector2(160,160),
+            new Vector2(-260,-398)).gameObject.AddComponent<RawImage>();
+        var wheel = galleryColorWheel.rectTransform;
+        galleryWheelIndicator = SettingsRect("Selected color",wheel,new Vector2(10,10),Vector2.zero);
+        var indicator = galleryWheelIndicator.gameObject.AddComponent<UnityEngine.UI.Image>();
+        indicator.color = Color.white;
+        indicator.raycastTarget = false;
+        EventTrigger trigger = wheel.gameObject.AddComponent<EventTrigger>();
+        trigger.triggers = new List<EventTrigger.Entry>();
+        foreach (EventTriggerType type in new[] { EventTriggerType.PointerDown, EventTriggerType.Drag })
+        {
+            var entry = new EventTrigger.Entry { eventID = type };
+            entry.callback.AddListener(data => PickGalleryColor(data as PointerEventData));
+            trigger.triggers.Add(entry);
+        }
+        galleryDyeGroupButton = GalleryButton(panel,"Color 1 *", -70,-391,108, () =>
+        {
+            galleryDyeGroup = 0;
+            RefreshOwnSpriteGallery();
+        });
+        galleryDyeGroupButton.GetComponent<RectTransform>().sizeDelta = new Vector2(108,34);
+        gallerySecondDyeGroupButton = GalleryButton(panel,"Color 2", 45,-391,108, () =>
+        {
+            galleryDyeGroup = 1;
+            RefreshOwnSpriteGallery();
+        });
+        gallerySecondDyeGroupButton.GetComponent<RectTransform>().sizeDelta = new Vector2(108,34);
+        galleryMetalDyeGroupButton=GalleryButton(panel,"Color 3",162,-391,116,() =>
+        {
+            galleryDyeGroup=2;
+            RefreshOwnSpriteGallery();
+        });
+        galleryMetalDyeGroupButton.GetComponent<RectTransform>().sizeDelta=new Vector2(116,34);
+        galleryTintButton = GalleryButton(panel,"Color 1: Off", 45,-429,340, () =>
+        {
+            if (gallerySkinOnly || galleryClassMode) return;
+            PlayerVisualOptions.SetDyeEnabled(galleryDyeGroup, !PlayerVisualOptions.DyeEnabled(galleryDyeGroup));
+            RefreshOwnSpriteGallery();
+        });
+        galleryTintButton.GetComponent<RectTransform>().sizeDelta = new Vector2(340,34);
+        galleryDyeSwatch = SettingsRect("Dye color swatch", panel, new Vector2(28,24),
+            new Vector2(-140,-470)).gameObject.AddComponent<UnityEngine.UI.Image>();
+        galleryDyeSwatch.raycastTarget = false;
+        galleryValueInfo = SettingsText(panel,"Brightness: 100%",new Vector2(160,25),new Vector2(-20,-470),15);
+        galleryTintValueSlider = CreateAdvancedRespawnSlider(panel,"Dye brightness",0,100,-470,value =>
+        {
+            if (updatingGalleryControls || !GalleryColorToolsAvailable()) return;
+            Color.RGBToHSV(PlayerVisualOptions.DyeColor(galleryDyeGroup),out float h,out float sat,out float oldValue);
+            if (oldValue <= 0f) { h = galleryLastHue[galleryDyeGroup]; sat = galleryLastSaturation[galleryDyeGroup]; }
+            PlayerVisualOptions.SetDyeColor(galleryDyeGroup,Color.HSVToRGB(h,sat,value / 100f));
+            RefreshOwnSpriteGallery();
+        });
+        galleryStrengthInfo = SettingsText(panel,"Strength: 100%",new Vector2(180,25),new Vector2(-25,-505),16);
+        galleryTintStrengthSlider = CreateAdvancedRespawnSlider(panel,"Dye strength",0,15,-505,value =>
+        {
+            if (updatingGalleryControls || !GalleryColorToolsAvailable()) return;
+            PlayerVisualOptions.SetDyeStrength(galleryDyeGroup,value / 15f);
+            RefreshOwnSpriteGallery();
+        });
+
+        // Common color swatches, including low-brightness shades that are
+        // awkward to select directly with a hue/saturation wheel.
+        string[] names = { "Black", "Gray", "White", "Brown", "Red", "Orange",
+                           "Yellow", "Green", "Cyan", "Blue", "Purple", "Pink" };
+        Color32[] colors = {
+            new Color32(0,0,0,255), new Color32(128,128,128,255),
+            new Color32(255,255,255,255), new Color32(117,73,39,255),
+            new Color32(220,35,35,255), new Color32(245,128,30,255),
+            new Color32(245,222,45,255), new Color32(48,170,64,255),
+            new Color32(35,205,215,255), new Color32(45,93,220,255),
+            new Color32(142,62,185,255), new Color32(236,118,169,255)
+        };
+        for (int i = 0; i < names.Length; i++)
+        {
+            Color preset = colors[i];
+            RectTransform swatch = SettingsRect("Preset " + names[i], panel,
+                new Vector2(52,27), new Vector2(-95 + 56 * (i % 6),-540 - 31 * (i / 6)));
+            var swatchImage = swatch.gameObject.AddComponent<UnityEngine.UI.Image>();
+            swatchImage.color = preset;
+            var button = swatch.gameObject.AddComponent<UnityEngine.UI.Button>();
+            button.targetGraphic = swatchImage;
+            button.onClick.AddListener(() =>
+            {
+                if (!GalleryColorToolsAvailable()) return;
+                PlayerVisualOptions.SetDyeColor(galleryDyeGroup,preset);
+                PlayerVisualOptions.SetDyeStrength(galleryDyeGroup,1f);
+                RefreshOwnSpriteGallery();
+            });
+            Text label = SettingsText(swatch,names[i],new Vector2(52,27),Vector2.zero,13);
+            label.alignment = TextAnchor.MiddleCenter;
+            label.color = (.299f * preset.r + .587f * preset.g + .114f * preset.b) > .53f
+                ? Color.black : Color.white;
+            galleryPresetButtons.Add(swatch.gameObject);
+        }
+        galleryResetColorButton = GalleryButton(panel,"Reset colors", -260,-577,150, () =>
+        {
+            if (!GalleryColorToolsAvailable()) return;
+            if(galleryDyeGroup==3)PlayerVisualOptions.ResetSkin();
+            else PlayerVisualOptions.ResetDyes();
+            RefreshOwnSpriteGallery();
+        });
+        galleryResetColorButton.GetComponent<RectTransform>().sizeDelta = new Vector2(150,31);
+        string[] metalNames={"Silver","Gold","Dark steel","Daedric"};
+        Color32[] metalColors={
+            new Color32(160,166,178,255),new Color32(190,132,34,255),
+            new Color32(38,42,51,255),new Color32(125,18,24,255)
+        };
+        for(int i=0;i<metalNames.Length;i++)
+        {
+            Color preset=metalColors[i];
+            GameObject button=GalleryButton(panel,metalNames[i],-95+i*87,-602,83,() =>
+            {
+                if (gallerySkinOnly || galleryClassMode || galleryDyeGroup != 2) return;
+                PlayerVisualOptions.SetDyeColor(2,preset);
+                PlayerVisualOptions.SetDyeStrength(2,1f);
+                RefreshOwnSpriteGallery();
+            });
+            button.GetComponent<RectTransform>().sizeDelta=new Vector2(83,31);
+            galleryMetalPresetButtons.Add(button);
+        }
+        galleryTintInfo = SettingsText(panel,"",new Vector2(710,25),new Vector2(0,-638),15);
+        galleryBackButton = GalleryButton(panel,"Back",0,-668,190,CloseOwnSpriteGallery);
+        ownSpriteGalleryPanel.SetActive(false);
+    }
+
+    readonly float[] galleryLastHue = new float[4];
+    readonly float[] galleryLastSaturation = new float[4];
+    void OpenOwnSpriteGallery()
+    {
+        galleryReturnClothGroup = 0;
+        OpenOwnSpriteGalleryCore(false);
+    }
+
+    void OpenSkinColorGallery()
+    {
+        galleryReturnClothGroup = Mathf.Clamp(galleryDyeGroup, 0, 2);
+        OpenOwnSpriteGalleryCore(true);
+    }
+
+    bool GalleryColorToolsAvailable()
+    {
+        return ownSpriteGalleryPanel != null && ownSpriteGalleryPanel.activeSelf &&
+            (gallerySkinOnly ? PlayerVisualOptions.SkinMode == 2 : !galleryClassMode);
+    }
+
+    void UpdateOwnGalleryControls()
+    {
+        bool own = !gallerySkinOnly;
+        bool clothTools = own && !galleryClassMode;
+        bool colorTools = GalleryColorToolsAvailable();
+        galleryHeading.text = own ? "Your character" : "Skin color";
+        galleryDescription.rectTransform.sizeDelta = own ? new Vector2(470,38) : new Vector2(700,38);
+        galleryDescription.rectTransform.anchoredPosition = own ? new Vector2(-125,-48) : new Vector2(0,-48);
+        galleryDescription.text = own ? "Choose the sprite others see (your actual class and gear are unchanged)." :
+            "Choose how exposed skin on your sprite is colored. This does not change your character's race.";
+        ownSpriteModeButton.SetActive(own);
+        galleryGenderButton.SetActive(clothTools);
+        galleryHeadCaption.gameObject.SetActive(own);
+        galleryHeadPreview.gameObject.SetActive(own);
+        ownFaceButton.SetActive(own);
+        galleryFaceDescription.gameObject.SetActive(own);
+        ownSkinButton.SetActive(own);
+        gallerySkinDescription.gameObject.SetActive(!own);
+        string[] modes = { "Original", "Character race", "Custom color" };
+        int skinMode = PlayerVisualOptions.SkinMode;
+        for (int i = 0; i < gallerySkinModeButtons.Length; i++)
+        {
+            gallerySkinModeButtons[i].SetActive(!own);
+            SetButtonText(gallerySkinModeButtons[i], modes[i] + (skinMode == i ? "  *" : ""));
+        }
+        gallerySkinDescription.text = skinMode == 0 ? "Original: keeps the sprite's original skin tone." :
+            skinMode == 1 ? "Character race: applies a preset skin tone based on your character's race." :
+            "Custom color: choose your own color, brightness and strength below.";
+        SetButtonText(ownSkinButton, "Skin color: " + modes[skinMode] + "...");
+        SetButtonText(ownSpriteModeButton, galleryClassMode ? "Sprite: Class sprite" : "Sprite: Custom sprite");
+        SetButtonText(ownFaceButton, PlayerVisualOptions.UseCharacterFace ? "Face: Character" : "Face: Original");
+        galleryFaceDescription.text = PlayerVisualOptions.UseCharacterFace
+            ? "Uses your character portrait under the sprite's hood or helmet in supported poses."
+            : "Keeps the face drawn on the original sprite.";
+        galleryTintButton.SetActive(clothTools);
+        galleryDyeGroupButton.SetActive(clothTools);
+        gallerySecondDyeGroupButton.SetActive(clothTools);
+        galleryMetalDyeGroupButton.SetActive(clothTools);
+        galleryDyeSwatch.gameObject.SetActive(colorTools);
+        foreach (GameObject button in galleryPresetButtons) button.SetActive(colorTools);
+        galleryColorWheel.gameObject.SetActive(colorTools);
+        galleryValueInfo.gameObject.SetActive(colorTools);
+        galleryTintValueSlider.gameObject.SetActive(colorTools);
+        galleryStrengthInfo.gameObject.SetActive(colorTools);
+        galleryTintStrengthSlider.gameObject.SetActive(colorTools);
+        galleryResetColorButton.SetActive(colorTools);
+        foreach (GameObject button in galleryMetalPresetButtons)
+            button.SetActive(clothTools && galleryDyeGroup == 2);
+
+        // Collapse the unused lower controls instead of leaving a tall empty page.
+        float height = colorTools ? OwnAppearanceFullHeight : own ? 480f : 445f;
+        ownSpriteGalleryPanel.GetComponent<RectTransform>().sizeDelta = new Vector2(OwnAppearanceWidth,height);
+        galleryTintInfo.rectTransform.anchoredPosition = new Vector2(0, colorTools ? -638f : own ? -390f : -357f);
+        galleryBackButton.GetComponent<RectTransform>().anchoredPosition =
+            new Vector2(0, colorTools ? -668f : own ? -427f : -390f);
+        SetButtonText(galleryBackButton, own ? "Back" : "Back to character");
+        ScaleOptionsPage(ownSpriteGalleryPanel, OwnAppearanceWidth, height);
+    }
+
+    void OpenOwnSpriteGalleryCore(bool skinOnly)
+    {
+        if (ownSpriteGalleryPanel == null || existingOptionsPanel == null) return;
+        galleryClassMode = !PlayerVisualOptions.UseCustomSprite;
+        gallerySkinOnly = skinOnly;
+        galleryDyeGroup = skinOnly ? 3 : galleryReturnClothGroup;
+        capturingPaperdollShortcut = false;
+        shortcutCaptureNotice = null;
+        existingOptionsPanel.SetActive(false);
+        if (paperdollSettingsPanel != null) paperdollSettingsPanel.SetActive(false);
+        ownSpriteGalleryPanel.SetActive(true);
+        if (galleryWheelTexture == null)
+        {
+            const int size = 128;
+            galleryWheelTexture = new Texture2D(size,size,TextureFormat.RGBA32,false);
+            galleryWheelTexture.wrapMode = TextureWrapMode.Clamp;
+            Color32[] pixels = new Color32[size*size];
+            for (int y=0;y<size;y++) for (int x=0;x<size;x++)
+            {
+                float dx = (x + .5f) * 2f / size - 1f;
+                float dy = (y + .5f) * 2f / size - 1f;
+                float sat = Mathf.Sqrt(dx*dx+dy*dy);
+                pixels[y*size+x] = sat > 1f ? new Color32(0,0,0,0) :
+                    (Color32)Color.HSVToRGB(Mathf.Repeat(Mathf.Atan2(dy,dx)/(2f*Mathf.PI),1f),sat,1f);
+            }
+            galleryWheelTexture.SetPixels32(pixels);
+            galleryWheelTexture.Apply(false,true);
+            galleryColorWheel.texture = galleryWheelTexture;
+        }
+        RefreshOwnSpriteGallery();
+        ScaleOptionsPage(ownSpriteGalleryPanel, OwnAppearanceWidth,
+            ownSpriteGalleryPanel.GetComponent<RectTransform>().sizeDelta.y);
+    }
+
+    void CloseOwnSpriteGallery()
+    {
+        PlayerPrefs.Save();
+        if (gallerySkinOnly)
+        {
+            OpenOwnSpriteGalleryCore(false);
+            return;
+        }
+        ClosePaperdollSettings();
+    }
+
+    Texture2D GetSpritePreview(int index,int gender)
+    {
+        int key = index * 2 + gender;
+        Texture2D texture;
+        if (ownSpritePreviewCache.TryGetValue(key,out texture)) return texture;
+        try
+        {
+            if (DaggerfallUnity.Instance == null || !DaggerfallUnity.Instance.IsReady) return null;
+            MobileEnemy enemy;
+            if (!GameObjectHelper.EnemyDict.TryGetValue((int)PlayerVisualOptions.TypeForFamily(index), out enemy))
+                return null;
+            int archive = gender == 0 ? enemy.MaleTexture : enemy.FemaleTexture;
+            int record = enemy.HasIdle ? 15 : 0;
+            // Same archive as the real mobile. Respect loose/asset-bundle
+            // texture replacement and only destroy textures explicitly owned by us.
+            // The mobile loader recognizes replacement archives by record 0/frame 0.
+            // Remember that too, even if the front pose itself falls back to vanilla.
+            Texture2D modFirstFrame;
+            if (DaggerfallUnity.Settings.AssetInjection &&
+                (TextureReplacement.TextureExistsAmongLooseFiles(archive,0,0) ||
+                 (ModManager.Instance && ModManager.Instance.TryGetAsset(
+                    TextureReplacement.GetName(archive,0,0), false, out modFirstFrame))))
+                importedSpritePreviews.Add(key);
+            if (TextureReplacement.TryImportTextureFromLooseFiles(archive,record,0,TextureMap.Albedo,true,out texture))
+            {
+                importedSpritePreviews.Add(key);
+                ownedSpritePreviewTextures.Add(texture);
+            }
+            else if (TextureReplacement.TryImportTexture(archive,record,0,TextureMap.Albedo,true,out texture))
+                importedSpritePreviews.Add(key);
+            else
+            {
+                ImageData data = ImageReader.GetImageData(TextureFile.IndexToFileName(archive),record,0,true,false);
+                var colors = ImageReader.GetColors(data);
+                if (colors != null)
+                {
+                    texture = ImageReader.GetTexture(colors,data.width,data.height);
+                    ownedSpritePreviewTextures.Add(texture);
+                }
+            }
+            if (texture != null && !importedSpritePreviews.Contains(key)) texture.filterMode = FilterMode.Point;
+            ownSpritePreviewCache[key] = texture;
+            return texture;
+        }
+        catch (System.Exception ex)
+        {
+            Debug.LogWarning("[PlayerAppearance] Sprite preview unavailable: " + ex.Message);
+            ownSpritePreviewCache[key] = null;
+            return null;
+        }
+    }
+
+    int CurrentPreviewFamily(int gender)
+    {
+        if(PlayerVisualOptions.UseCustomSprite)return PlayerVisualOptions.Family;
+        if(PlayerVisualOptions.IsCustomClass)return PlayerVisualOptions.CustomClassFamily;
+        var entity=GameManager.HasInstance?GameManager.Instance.PlayerEntity:null;
+        MobileEnemy actual;
+        if(entity!=null && entity.Career!=null &&
+           GameObjectHelper.EnemyDict.TryGetValue((int)SpriteMultiplayer.GetCorrectType(entity.Career.Name),out actual))
+        {
+            int archive=PlayerSpriteDye.ArchiveFor(actual,gender);
+            for(int i=0;i<PlayerVisualOptions.FamilyCount;i++)
+            {
+                MobileEnemy candidate;
+                if(GameObjectHelper.EnemyDict.TryGetValue((int)PlayerVisualOptions.TypeForFamily(i),out candidate) &&
+                   PlayerSpriteDye.ArchiveFor(candidate,gender)==archive)return i;
+            }
+        }
+        return 4;
+    }
+
+    void RefreshOwnSpriteGallery()
+    {
+        if (ownSpriteGalleryPanel == null || !ownSpriteGalleryPanel.activeSelf) return;
+        galleryClassMode = !PlayerVisualOptions.UseCustomSprite;
+        UpdateOwnGalleryControls();
+        int gender = galleryClassMode
+            ? (GameManager.HasInstance && GameManager.Instance.PlayerEntity != null &&
+               GameManager.Instance.PlayerEntity.Gender == DaggerfallWorkshop.Game.Entity.Genders.Female ? 1 : 0)
+            : PlayerVisualOptions.PreviewGender;
+        int selectedFamily = CurrentPreviewFamily(gender);
+        bool showAll = !gallerySkinOnly && (!galleryClassMode || PlayerVisualOptions.IsCustomClass);
+        string genderName = PlayerVisualOptions.GenderMode == 0 ? "Character" :
+            PlayerVisualOptions.GenderMode == 1 ? "Male" : "Female";
+        SetButtonText(galleryGenderButton,"Art gender: " + genderName);
+        SetButtonText(galleryDyeGroupButton,galleryDyeGroup == 0 ? "Color 1 *" : "Color 1");
+        SetButtonText(gallerySecondDyeGroupButton,galleryDyeGroup == 1 ? "Color 2 *" : "Color 2");
+        SetButtonText(galleryMetalDyeGroupButton,galleryDyeGroup==2?"Color 3 *":"Color 3");
+        SetButtonText(galleryResetColorButton,galleryDyeGroup==3?"Reset skin":"Reset colors");
+        if(galleryDyeGroup==3)
+            SetButtonText(galleryTintButton,"Skin: "+(PlayerVisualOptions.SkinMode==0?"Original":
+                PlayerVisualOptions.SkinMode==1?"Character race":"Custom color"));
+        else SetButtonText(galleryTintButton,(galleryDyeGroup==2?"Color 3 (Metal)":"Color "+(galleryDyeGroup+1)) + ": " +
+            (PlayerVisualOptions.DyeEnabled(galleryDyeGroup) ? "On" : "Off"));
+        ulong visual = galleryClassMode ? 0UL : PlayerVisualOptions.PackedVisual;
+        uint metalVisual=galleryClassMode ? 0u : PlayerVisualOptions.PackedMetalVisual;
+        // Ignore the selected family/gender bits when deciding whether colors changed.
+        ulong dyeVisual = visual & ~63UL;
+        bool faceEnabled=PlayerVisualOptions.UseCharacterFace;
+        string portraitArchive=null;
+        int portraitIndex=-1;
+        if (faceEnabled) PlayerSpriteFace.LocalIdentity(out portraitArchive,out portraitIndex);
+        bool faceChanged=faceEnabled!=galleryLastFaceEnabled ||
+            portraitArchive!=galleryFaceArchive || portraitIndex!=galleryFaceIndex;
+        if (faceChanged)
+        {
+            galleryPortrait=faceEnabled ? PlayerSpriteFace.Load(portraitArchive,portraitIndex) : null;
+            galleryStockPortrait=faceEnabled ? PlayerSpriteFace.LoadStock(portraitArchive,portraitIndex) : null;
+            galleryFaceArchive=portraitArchive; galleryFaceIndex=portraitIndex;
+            galleryLastFaceEnabled=faceEnabled;
+        }
+        bool skinEnabled=PlayerVisualOptions.UseCharacterSkin;
+        int localRace=PlayerSpriteSkin.LocalRace();
+        uint customSkin=PlayerVisualOptions.PackedCustomSkinVisual;
+        float skinStrength=customSkin==0?1f:PlayerVisualOptions.VisualSkinStrength(customSkin);
+        bool skinChanged=gallerySkinEnabled!=skinEnabled || gallerySkinRace!=localRace ||
+            galleryLastCustomSkinVisual!=customSkin;
+        galleryLastCustomSkinVisual=customSkin;
+        gallerySkinEnabled=skinEnabled;gallerySkinRace=localRace;
+        bool dyeChanged = galleryLastDyeVisual != dyeVisual || galleryLastMetalVisual!=metalVisual || galleryPreviewGender != gender || faceChanged || skinChanged;
+        for (int i=0;i<ownSpritePreviews.Count;i++)
+        {
+            RawImage image = ownSpritePreviews[i];
+            var card=ownSpriteCardBackgrounds[i];
+            bool show = showAll || i == selectedFamily;
+            card.gameObject.SetActive(show);
+            card.GetComponent<UnityEngine.UI.Button>().interactable = showAll;
+            card.GetComponent<UnityEngine.UI.Button>().transition = showAll ?
+                UnityEngine.UI.Selectable.Transition.ColorTint : UnityEngine.UI.Selectable.Transition.None;
+            card.rectTransform.sizeDelta = showAll ? new Vector2(112,118) :
+                gallerySkinOnly ? new Vector2(220,268) : new Vector2(220,240);
+            card.rectTransform.anchoredPosition = showAll ?
+                new Vector2(-300+(i%4)*120,-140-(i/4)*124) :
+                gallerySkinOnly ? new Vector2(-180,-86) : new Vector2(-125,-140);
+            ownSpriteCardLabels[i].rectTransform.anchoredPosition = showAll ? new Vector2(0,-89) :
+                gallerySkinOnly ? new Vector2(0,-232) : new Vector2(0,-208);
+            ownSpriteCardLabels[i].rectTransform.sizeDelta=showAll ? new Vector2(112,28) : new Vector2(220,28);
+            if(!show)
+            {
+                // Inactive cards must regenerate when reopening the sprite gallery.
+                image.texture=null;
+                continue;
+            }
+            if (dyeChanged || image.texture == null)
+            {
+                int key = i * 2 + gender;
+                Texture2D original = GetSpritePreview(i,gender);
+                Texture2D texture = original;
+                // Preview the accessible replacement frame with the same
+                // guarded projection. VE's runtime variant loader can choose
+                // different art; no mod-specific assets are loaded here.
+                MobileEnemy previewEnemy;
+                bool knownEnemy=GameObjectHelper.EnemyDict.TryGetValue((int)PlayerVisualOptions.TypeForFamily(i),out previewEnemy);
+                int previewArchive=knownEnemy ? PlayerSpriteDye.ArchiveFor(previewEnemy,gender) : -1;
+                Color32? skinTone=skinEnabled && PlayerSpriteSkin.Supports(previewArchive) ?
+                    PlayerSpriteSkin.ResolveTone(skinEnabled,localRace,customSkin) : null;
+                if (original != null && importedSpritePreviews.Contains(key) &&
+                    (PlayerVisualOptions.HasAnyDye(visual) || metalVisual!=0 || skinTone.HasValue || galleryStockPortrait!=null) &&
+                    (long)original.width * original.height <= 2L * 1024 * 1024)
+                {
+                    try
+                    {
+                        Color32[] pixels=PlayerSpriteDye.ReadPixels(original);
+                        bool extra=metalVisual!=0||skinTone.HasValue||galleryStockPortrait!=null;
+                        Color32[] source=extra?(Color32[])pixels.Clone():null;
+                        int green, teal;
+                        PlayerSpriteImportedMasks.PreparedFrame prepared=null;
+                        if(knownEnemy)prepared=galleryImportedMasks.PrepareFrameForTexture(previewArchive,
+                            previewEnemy.HasIdle?15:0,0,original.width,original.height,false);
+                        int n=PlayerSpriteDye.RecolorImportedCloth(pixels,original.width,original.height,visual,out green,out teal,previewArchive,false,prepared);
+                        if(extra && knownEnemy)
+                        {
+                            try
+                            {
+                                n+=galleryImportedMasks.Composite(source,pixels,original.width,original.height,
+                                    previewArchive,previewEnemy.HasIdle?15:0,0,metalVisual,skinTone,skinStrength,
+                                    galleryStockPortrait,false).Count;
+                            }
+                            catch (System.Exception ex)
+                            {
+                                System.Array.Copy(source,pixels,source.Length);
+                                n=PlayerSpriteDye.RecolorImportedCloth(pixels,original.width,original.height,visual,out green,out teal,previewArchive,false,prepared);
+                                Debug.LogWarning("[PlayerAppearance] Imported mask preview skipped: "+ex.Message);
+                            }
+                        }
+                        if(n>0)
+                        {
+                            Texture2D dyed;
+                            dyedSpritePreviews.TryGetValue(key,out dyed);
+                            if(dyed==null)
+                            {
+                                dyed=new Texture2D(original.width,original.height,TextureFormat.RGBA32,false,false);
+                                dyed.name=original.name+" (Co-op appearance preview)";
+                                dyed.filterMode=original.filterMode;
+                                dyed.wrapMode=original.wrapMode;
+                                dyedSpritePreviews[key]=dyed;
+                            }
+                            dyed.SetPixels32(pixels);
+                            dyed.Apply(false,false);
+                            texture=dyed;
+                        }
+                    }
+                    catch(System.Exception ex)
+                    {
+                        Debug.LogWarning("[PlayerAppearance] Imported dye preview skipped: "+ex.Message);
+                    }
+                }
+                else if (original != null && !importedSpritePreviews.Contains(key) && (PlayerVisualOptions.HasAnyDye(visual) || galleryPortrait!=null || skinTone.HasValue || metalVisual!=0))
+                {
+                    try
+                    {
+                        PlayerSpriteDye.Mask mask;
+                        if (!previewDyeMasks.TryGetValue(key,out mask))
+                        {
+                            MobileEnemy enemy;
+                            if (GameObjectHelper.EnemyDict.TryGetValue((int)PlayerVisualOptions.TypeForFamily(i),out enemy))
+                                mask = PlayerSpriteDye.CreateMask(original,PlayerSpriteDye.ArchiveFor(enemy,gender),enemy.HasIdle ? 15 : 0);
+                            previewDyeMasks[key] = mask;
+                        }
+                        if (mask != null && mask.HasPixels)
+                        {
+                            Texture2D dyed;
+                            dyedSpritePreviews.TryGetValue(key,out dyed);
+                            dyed = PlayerSpriteDye.Apply(mask,dyed,visual,galleryPortrait,skinTone,metalVisual,skinStrength);
+                            if (dyed != null) { dyed.filterMode = FilterMode.Point; dyedSpritePreviews[key] = dyed; texture = dyed; }
+                        }
+                    }
+                    catch (System.Exception ex)
+                    {
+                        Debug.LogWarning("[PlayerAppearance] Dye preview skipped: " + ex.Message);
+                        previewDyeMasks[key] = null;
+                    }
+                }
+                image.texture = texture;
+                ownSpriteCardLabels[i].text = PlayerVisualOptions.FamilyNames[i] +
+                    (texture == null ? " (missing)" : "");
+            }
+            if(image.texture!=null)
+            {
+                float scale = Mathf.Min((showAll ? 100f : 204f)/image.texture.width,
+                    (showAll ? 82f : gallerySkinOnly ? 224f : 200f)/image.texture.height);
+                image.rectTransform.sizeDelta=new Vector2(image.texture.width*scale,image.texture.height*scale);
+            }
+            image.color = Color.white;
+            ownSpriteCardBackgrounds[i].color = i == selectedFamily
+                ? new Color(.44f,.38f,.19f,1f) : new Color(.18f,.18f,.18f,1f);
+        }
+        RefreshGalleryHead(selectedFamily, gender);
+        galleryLastDyeVisual = dyeVisual;
+        galleryLastMetalVisual=metalVisual;
+        galleryPreviewGender = gender;
+        Color selected = PlayerVisualOptions.DyeColor(galleryDyeGroup);
+        galleryDyeSwatch.color = selected;
+        Color.RGBToHSV(selected,out float hue,out float saturation,out float value);
+        if (value > 0f)
+        {
+            galleryLastHue[galleryDyeGroup] = hue;
+            galleryLastSaturation[galleryDyeGroup] = saturation;
+        }
+        float angle = galleryLastHue[galleryDyeGroup] * 2f*Mathf.PI;
+        galleryWheelIndicator.anchoredPosition = new Vector2(
+            Mathf.Cos(angle)*galleryLastSaturation[galleryDyeGroup]*80f,
+            -75f+Mathf.Sin(angle)*galleryLastSaturation[galleryDyeGroup]*80f);
+        updatingGalleryControls = true;
+        galleryTintValueSlider.value = Mathf.RoundToInt(value*100f);
+        galleryTintStrengthSlider.value = Mathf.RoundToInt(PlayerVisualOptions.DyeStrength(galleryDyeGroup)*15f);
+        updatingGalleryControls = false;
+        galleryValueInfo.text = "Brightness: " + Mathf.RoundToInt(value*100f) + "%";
+        galleryStrengthInfo.text = "Strength: " + Mathf.RoundToInt(PlayerVisualOptions.DyeStrength(galleryDyeGroup)*100f) + "%";
+        bool imported = importedSpritePreviews.Contains(selectedFamily * 2 + gender);
+        galleryTintInfo.text = "Selected: " + PlayerVisualOptions.FamilyNames[selectedFamily] +
+            (gallerySkinOnly ? (imported?"  |  Replacement preview: approximate skin projection.":"  |  Skin applies to exposed skin only.") :
+             galleryClassMode ? (PlayerVisualOptions.IsCustomClass ? "  |  Choose your custom class fallback (starts as Thief)." :
+                "  |  Follows your class; uses stock clothing colors.") :
+             imported ? "  |  Replacement preview: approximate dyes, skin and face." :
+             "  |  Color 1/2: fabric. Color 3: metal armor (if present).");
+    }
+
+    void RefreshGalleryHead(int family, int gender)
+    {
+        if (gallerySkinOnly || galleryHeadPreview == null) return;
+        Texture texture = ownSpritePreviews[family].texture;
+        galleryHeadPreview.texture = null;
+        galleryHeadPreview.enabled = false;
+        galleryHeadCaption.text = "Face preview unavailable";
+        // Normalize the head crop to the preview size rather than using
+        // unscaled stock coordinates for a replacement.
+        int key = family * 2 + gender;
+        if (texture == null) return;
+        MobileEnemy enemy;
+        if (!GameObjectHelper.EnemyDict.TryGetValue((int)PlayerVisualOptions.TypeForFamily(family), out enemy)) return;
+        int archive = PlayerSpriteDye.ArchiveFor(enemy, gender);
+        var face = PlayerSpriteFaceMasks.Get(archive, enemy.HasIdle ? 15 : 0, 0);
+        if(face==null)return;
+        bool imported=importedSpritePreviews.Contains(key);
+        if(!imported && (texture.width!=face.Width || texture.height!=face.Height))return;
+        float sx=(float)texture.width/face.Width,sy=(float)texture.height/face.Height;
+        if(imported && Mathf.Abs(sx-sy)>Mathf.Max(.065f*(sx+sy)*.5f,1.5f/Mathf.Min(face.Width,face.Height)))return;
+        int x0=Mathf.Max(0,Mathf.FloorToInt((face.X-5)*sx));
+        int y0=Mathf.Max(0,Mathf.FloorToInt((face.Y-8)*sy));
+        int x1=Mathf.Min(texture.width,Mathf.CeilToInt((face.X+face.W+5)*sx));
+        int y1=Mathf.Min(texture.height,Mathf.CeilToInt((face.Y+face.H+4)*sy));
+        int w = x1-x0, h = y1-y0;
+        if (w <= 0 || h <= 0) return;
+        // Face mask coordinates are top-left; Unity RawImage UVs are bottom-left.
+        galleryHeadPreview.uvRect = new Rect((float)x0/texture.width,
+            1f-(float)y1/texture.height, (float)w/texture.width, (float)h/texture.height);
+        float zoom = Mathf.Min(144f/w, 116f/h);
+        float displayHeight = h*zoom;
+        galleryHeadPreview.rectTransform.sizeDelta = new Vector2(w*zoom,displayHeight);
+        galleryHeadPreview.rectTransform.anchoredPosition =
+            new Vector2(250f,-80f-(116f-displayHeight)*.5f);
+        galleryHeadPreview.texture = texture;
+        galleryHeadPreview.enabled = true;
+        galleryHeadCaption.text = imported ? "Replacement face preview" : "Face preview";
+    }
+
+    void PickGalleryColor(PointerEventData pointer)
+    {
+        if (pointer == null || galleryColorWheel == null || !GalleryColorToolsAvailable()) return;
+        if (!RectTransformUtility.ScreenPointToLocalPointInRectangle(galleryColorWheel.rectTransform,
+            pointer.position,pointer.pressEventCamera,out Vector2 pt)) return;
+        pt = new Vector2(pt.x / 80f,(pt.y+80f)/80f);
+        galleryLastHue[galleryDyeGroup] = Mathf.Repeat(Mathf.Atan2(pt.y,pt.x)/(2f*Mathf.PI),1f);
+        galleryLastSaturation[galleryDyeGroup] = Mathf.Clamp01(pt.magnitude);
+        Color.RGBToHSV(PlayerVisualOptions.DyeColor(galleryDyeGroup),out float oldHue,out float oldSat,out float value);
+        // Picking a hue after the black preset should visibly select that hue.
+        if (value <= 0f) value = 1f;
+        PlayerVisualOptions.SetDyeColor(galleryDyeGroup,Color.HSVToRGB(galleryLastHue[galleryDyeGroup],galleryLastSaturation[galleryDyeGroup],value));
+        RefreshOwnSpriteGallery();
     }
 
     // The old prefab has a ContentSizeFitter on its vertical options group; as controls
@@ -1865,6 +2699,12 @@ public class HudMultiplayer : MonoBehaviour
 
     void OnDestroy()
     {
+        PlayerPrefs.Save();
+        if (galleryWheelTexture != null) Destroy(galleryWheelTexture);
+        foreach (Texture2D texture in ownedSpritePreviewTextures)
+            if (texture != null) Destroy(texture);
+        foreach (Texture2D texture in dyedSpritePreviews.Values)
+            if (texture != null) Destroy(texture);
         if (connectionManager != null)
             connectionManager.ShowDirectNetworkHud(false);
 

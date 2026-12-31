@@ -2872,13 +2872,22 @@ private static IEnumerator MoveQuestEnemyToRoot(DaggerfallEnemy enemy, SiteTypes
         /// <param name="reaction">Foe is hostile by default but can optionally set to passive.</param>
         /// <returns>GameObject[] array of 1-N foes. Array can be null or empty if create fails.</returns>
 // Identify the first caller outside GameObjectHelper/FoeSpawner.
-        // This is used only to pair the vanilla external-object pattern within one frame;
-        // no mod or assembly name is hard-coded.
+        // Return the neutral call stack as well as the existing pairing key so
+        // optional compatibility adapters can own their external placement policy.
         static string GetExternalFoeCallerKey()
         {
+            System.Diagnostics.StackTrace trace;
+            int frameIndex;
+            return GetExternalFoeCallerKey(out trace, out frameIndex);
+        }
+
+        static string GetExternalFoeCallerKey(out System.Diagnostics.StackTrace trace, out int frameIndex)
+        {
+            trace = null;
+            frameIndex = -1;
             try
             {
-                System.Diagnostics.StackTrace trace = new System.Diagnostics.StackTrace(false);
+                trace = new System.Diagnostics.StackTrace(false);
                 for (int i = 0; i < trace.FrameCount; i++)
                 {
                     System.Diagnostics.StackFrame frame = trace.GetFrame(i);
@@ -2891,6 +2900,7 @@ private static IEnumerator MoveQuestEnemyToRoot(DaggerfallEnemy enemy, SiteTypes
                         declaringType == typeof(FoeSpawner))
                         continue;
 
+                    frameIndex = i;
                     return declaringType.FullName + "." + method.Name;
                 }
             }
@@ -2899,6 +2909,30 @@ private static IEnumerator MoveQuestEnemyToRoot(DaggerfallEnemy enemy, SiteTypes
             return string.Empty;
         }
 
+        // Internal, optional external placement adapter. A handler claims only
+        // requests it owns; otherwise the original general path is unchanged.
+        // A claimed request never falls through to generic network spawning.
+        internal delegate bool ExternalFoePlacementHandler(System.Diagnostics.StackTrace trace,
+            int frameIndex, string callerKey, Vector3 position, MobileTypes foeType, int count,
+            MobileReactions reaction, Foe foeResource, bool allied, int level, out GameObject[] result);
+        internal static event ExternalFoePlacementHandler ExternalFoePlacementRequested;
+
+        static bool TryHandleExternalFoePlacement(System.Diagnostics.StackTrace trace, int frameIndex,
+            string callerKey, Vector3 position, MobileTypes foeType, int count, MobileReactions reaction,
+            Foe foeResource, bool allied, int level, out GameObject[] result)
+        {
+            result = null;
+            var handlers = ExternalFoePlacementRequested;
+            if (handlers == null || trace == null || frameIndex < 0) return false;
+            foreach (ExternalFoePlacementHandler handler in handlers.GetInvocationList())
+            {
+                if (handler(trace, frameIndex, callerKey, position, foeType, count, reaction,
+                    foeResource, allied, level, out result))
+                    return true;
+            }
+            result = null;
+            return false;
+        }
 
         // Pure-client external callers sometimes need the real return objects because they
         // customize them and only afterwards hand them to a zero-count FoeSpawner. Track
@@ -2997,14 +3031,15 @@ private static IEnumerator MoveQuestEnemyToRoot(DaggerfallEnemy enemy, SiteTypes
 
         // Create real DFU enemy objects for an external caller to customize, but do not
         // add them to Mirror yet. FoeSpawner will place these same objects first.
-        static GameObject[] CreatePendingExternalFoeGameObjects(
+        internal static GameObject[] CreatePendingExternalFoeGameObjects(
             Vector3 position,
             MobileTypes foeType,
             int spawnCount,
             MobileReactions reaction,
             Foe foeResource,
             bool alliedToPlayer,
-            int spawnScalingLevel)
+            int spawnScalingLevel,
+            bool traceExternal = true)
         {
             List<GameObject> gameObjects = new List<GameObject>();
 
@@ -3017,10 +3052,10 @@ private static IEnumerator MoveQuestEnemyToRoot(DaggerfallEnemy enemy, SiteTypes
                     GetBestParent(),
                     position);
 
-                ExternalFoeLifetimeDiagnostics externalDiag = ExternalFoeLifetimeDiagnostics.Attach(
+                ExternalFoeLifetimeDiagnostics externalDiag = traceExternal ? ExternalFoeLifetimeDiagnostics.Attach(
                     go,
                     Mirror.NetworkServer.active ? "HOST_PENDING_EXTERNAL" : "CLIENT_STAGING_CREATED",
-                    PlayerMultiplayer.GetLocalPlayerNetIdSafe());
+                    PlayerMultiplayer.GetLocalPlayerNetIdSafe()) : null;
                 if (externalDiag != null)
                     externalDiag.Mark("CREATE_PENDING_BEFORE_SETUP");
 
@@ -3068,18 +3103,23 @@ private static IEnumerator MoveQuestEnemyToRoot(DaggerfallEnemy enemy, SiteTypes
                 // a local pending actor at this point and has not been NetworkServer.Spawn()ed.
                 if (externalDiag != null)
                     externalDiag.Mark("PENDING_BEFORE_RAISE_ENEMY_SPAWN");
-                ExternalFoeLifetimeDiagnostics.LogEnemySpawnSubscribers("PENDING_BEFORE_RAISE", go);
-                ExternalFoeLifetimeDiagnostics.LogComponents("PENDING_COMPONENTS_BEFORE_RAISE", go);
+                if (traceExternal)
+                {
+                    ExternalFoeLifetimeDiagnostics.LogEnemySpawnSubscribers("PENDING_BEFORE_RAISE", go);
+                    ExternalFoeLifetimeDiagnostics.LogComponents("PENDING_COMPONENTS_BEFORE_RAISE", go);
+                }
                 GameManager.Instance?.RaiseOnEnemySpawnEvent(go);
-                ExternalFoeLifetimeDiagnostics.LogComponents("PENDING_COMPONENTS_AFTER_RAISE", go);
+                if (traceExternal)
+                    ExternalFoeLifetimeDiagnostics.LogComponents("PENDING_COMPONENTS_AFTER_RAISE", go);
                 if (externalDiag != null)
                     externalDiag.Mark("PENDING_AFTER_RAISE_ENEMY_SPAWN");
                 gameObjects.Add(go);
             }
 
-            Debug.Log(
-                $"[ExternalFoeMP] Created {gameObjects.Count} local pending object(s) " +
-                $"type={foeType} reaction={reaction} level={spawnScalingLevel}; waiting for SetFoeGameObjects placement.");
+            if (traceExternal)
+                Debug.Log(
+                    $"[ExternalFoeMP] Created {gameObjects.Count} local pending object(s) " +
+                    $"type={foeType} reaction={reaction} level={spawnScalingLevel}; waiting for SetFoeGameObjects placement.");
 
             return gameObjects.ToArray();
         }
@@ -3134,7 +3174,13 @@ private static GameObject[] CreateFoeGameObjectsCore(Vector3 position, MobileTyp
     if (Mirror.NetworkClient.active || Mirror.NetworkServer.active)
     {
         FoeSpawner externalSpawner;
-        string externalCaller = GetExternalFoeCallerKey();
+        System.Diagnostics.StackTrace callerTrace;
+        int callerFrame;
+        string externalCaller = GetExternalFoeCallerKey(out callerTrace, out callerFrame);
+        GameObject[] handledFoes;
+        if (TryHandleExternalFoePlacement(callerTrace, callerFrame, externalCaller, position, foeType,
+            totalSpawns, reaction, foeResource, alliedToPlayer, spawnScalingLevel, out handledFoes))
+            return handledFoes;
         if (FoeSpawner.TryClaimPendingExternalSpawner(externalCaller, out externalSpawner))
         {
             Debug.Log(
@@ -3388,7 +3434,35 @@ public static GameObject[] CreateFoeGameObjectsInternal(Vector3 position, Mobile
     return CreateFoeGameObjectsInternal(position, foeType, spawnCount, reaction, foeResource, alliedToPlayer, spawnScalingLevel, null);
 }
 
-private static GameObject[] CreateFoeGameObjectsInternal(Vector3 position, MobileTypes foeType, int spawnCount, MobileReactions reaction, Foe foeResource, bool alliedToPlayer, int spawnScalingLevel, PlayerMultiplayer localSpawnRequester, bool alignConvertedCityGuard = false)
+// Ordinary remotely placed exterior foes have a position already selected on
+// the requester's terrain. Carry its exact player-coordinate frame into the
+// existing generic creation pipeline, without changing any public legacy API.
+private struct ExteriorFoeSpawnFrame
+{
+    public uint requesterNetId;
+    public int playerWorldX, playerWorldZ;
+    public Vector3 playerUnityPosition;
+}
+
+public static GameObject[] CreateExteriorFoeFromRequesterSnapshot(Vector3 position, MobileTypes foeType,
+    bool alliedToPlayer, int spawnScalingLevel, uint requesterNetId,
+    int playerWorldX, int playerWorldZ, Vector3 playerUnityPosition)
+{
+    if (!NetworkServer.active)
+        return new GameObject[0];
+
+    var frame = new ExteriorFoeSpawnFrame
+    {
+        requesterNetId = requesterNetId,
+        playerWorldX = playerWorldX,
+        playerWorldZ = playerWorldZ,
+        playerUnityPosition = playerUnityPosition,
+    };
+    return CreateFoeGameObjectsInternal(position, foeType, 1, MobileReactions.Hostile,
+        null, alliedToPlayer, spawnScalingLevel, null, false, frame);
+}
+
+private static GameObject[] CreateFoeGameObjectsInternal(Vector3 position, MobileTypes foeType, int spawnCount, MobileReactions reaction, Foe foeResource, bool alliedToPlayer, int spawnScalingLevel, PlayerMultiplayer localSpawnRequester, bool alignConvertedCityGuard = false, ExteriorFoeSpawnFrame? exteriorFrame = null)
 {
     List<GameObject> gameObjects = new List<GameObject>();
 
@@ -3404,7 +3478,10 @@ private static GameObject[] CreateFoeGameObjectsInternal(Vector3 position, Mobil
             setupEnemy.ApplyEnemySettingsWithScalingLevel(foeType, reaction, gender, (byte)(alliedToPlayer ? 1 : 0), alliedToPlayer, spawnScalingLevel);
 
             MobileUnit mobileUnit = setupEnemy.GetMobileBillboardChild();
-            if (mobileUnit.Enemy.Behaviour != MobileBehaviour.Flying)
+            // The remote exterior spawner already raycast and checked clearance
+            // in the actual destination terrain. Aligning against the server's
+            // unrelated terrain could replace its correct arrival elevation.
+            if (!exteriorFrame.HasValue && mobileUnit.Enemy.Behaviour != MobileBehaviour.Flying)
             {
                 if (alignConvertedCityGuard && NetworkServer.active && foeType == MobileTypes.Knight_CityWatch)
                     AlignConvertedCityGuardToGround(go.GetComponent<CharacterController>());
@@ -3482,6 +3559,22 @@ private static GameObject[] CreateFoeGameObjectsInternal(Vector3 position, Mobil
                     world.SetDungeonSpawnContext(localSpawnRequester.netId, 0, 0, false);
                 else
                     world.SetSpawnContext(inBuilding, localSpawnRequester.netId);
+            }
+        }
+
+        // Stamp the new exterior foe before the server's initial spawn message.
+        // Do not read the remote player's interpolated transform on the server.
+        if (mpHostActive && exteriorFrame.HasValue)
+        {
+            ExteriorFoeSpawnFrame frame = exteriorFrame.Value;
+            go.transform.position = position;
+            var world = go.GetComponent<EnemyWorldPosition>();
+            if (world != null)
+            {
+                world.SetSpawnContext(false, frame.requesterNetId);
+                world.intendedSpawnPos = position;
+                world.worldBakedFromRequester = true;
+                world.InitializeFromPositionSnapshot(frame.playerWorldX, frame.playerWorldZ, frame.playerUnityPosition);
             }
         }
 
@@ -3814,3 +3907,4 @@ private static GameObject[] CreateFoeGameObjectsInternal(Vector3 position, Mobil
         }
     }
 }
+

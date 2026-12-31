@@ -273,6 +273,12 @@ public override void Update(DaggerfallEntityBehaviour sender)
             SoulTrapActive = false;
         }
 
+        // Preserve the original DFU signature for compiled mods.
+        public void SetEnemyCareer(MobileEnemy mobileEnemy, EntityTypes entityType)
+        {
+            SetEnemyCareer(mobileEnemy, entityType, 0);
+        }
+
         /// <summary>
         /// Sets enemy career and prepares entity settings.
         /// </summary>

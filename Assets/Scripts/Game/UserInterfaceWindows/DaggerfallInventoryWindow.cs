@@ -1,4 +1,4 @@
-﻿// Project:         Daggerfall Unity
+// Project:         Daggerfall Unity
 // Copyright:       Copyright (C) 2009-2023 Daggerfall Workshop
 // Web Site:        http://www.dfworkshop.net
 // License:         MIT License (http://www.opensource.org/licenses/mit-license.php)
@@ -174,6 +174,9 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
         protected bool chooseOne = false;
         protected Action<DaggerfallUnityItem> chooseOneCallback;
         protected bool shopShelfStealing = false;
+        // Only populated at party shop activation; ordinary loot never uses this session.
+        public global::ShopSync.Session PartyShopSession { get; set; }
+        bool partyShopTransferExecuting, partyShopTaken;
         protected bool isPrivateProperty = false;
         protected int lootTargetStartCount = 0;
 
@@ -344,6 +347,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         public override void Update()
         {
+            if (PartyShopSession != null && PartyShopSession.Pending) return;
             base.Update();
             if (networkSplitPending && uiManager.TopWindow == this)
             {
@@ -625,6 +629,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         void CloseInventoryWhenReady()
         {
+            if (PartyShopSession != null && PartyShopSession.Pending) return;
             if (networkEdit != null && networkEdit.EditPending)
             {
                 networkCloseDeferred = true;
@@ -641,6 +646,8 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         public override void OnPush()
         {
+            if (PartyShopSession != null && (lootTarget == null || lootTarget != PartyShopSession.Shelf))
+            { PartyShopSession.Close(); PartyShopSession = null; }
             toggleClosedBinding = InputManager.Instance.GetBinding(InputManager.Actions.Inventory);
 
             // Racial override can suppress inventory
@@ -670,14 +677,19 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
             // Use custom loot target if specified
             if (lootTarget != null)
             {
-                remoteItems = lootTarget.Items;
+                remoteItems = PartyShopSession != null ? PartyShopSession.View : lootTarget.Items;
+                partyShopTaken = false;
+                if (PartyShopSession != null) PartyShopSession.Changed = () => Refresh(false);
                 isPrivateProperty = lootTarget.houseOwned;
                 theftBasket = isPrivateProperty ? new ItemCollection() : null;
                 remoteTargetType = RemoteTargetTypes.Loot;
                 lootTargetStartCount = remoteItems.Count;
                 lootTarget.OnInventoryOpen();
-                LootMultiplayer.InventoryOpened(lootTarget);
-                WorldContainerSync.InventoryOpened(lootTarget);
+                if (PartyShopSession == null)
+                {
+                    LootMultiplayer.InventoryOpened(lootTarget);
+                    WorldContainerSync.InventoryOpened(lootTarget);
+                }
                 if (lootTarget.playerOwned && lootTarget.TextureArchive > 0)
                 {
                     dropIconArchive = lootTarget.TextureArchive;
@@ -748,7 +760,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
             chooseOne = false;
 
             // Handle stealing and reset shop shelf stealing mode
-            if (shopShelfStealing && remoteItems.Count < lootTargetStartCount)
+            if (shopShelfStealing && (PartyShopSession != null ? partyShopTaken : remoteItems.Count < lootTargetStartCount))
             {
                 playerEntity.TallyCrimeGuildRequirements(true, 1);
                 Debug.Log("Player crime detected: stealing from a shop!!");
@@ -787,10 +799,18 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
             if (lootTarget != null)
             {
                 // Remove loot container if empty
-                bool networkOwnsCleanup = LootMultiplayer.InventoryClosed(lootTarget);
-                WorldContainerSync.InventoryClosed(lootTarget);
-                if (lootTarget.Items.Count == 0 && !networkOwnsCleanup)
-                    GameObjectHelper.RemoveLootContainer(lootTarget);
+                if (PartyShopSession == null)
+                {
+                    bool networkOwnsCleanup = LootMultiplayer.InventoryClosed(lootTarget);
+                    WorldContainerSync.InventoryClosed(lootTarget);
+                    if (lootTarget.Items.Count == 0 && !networkOwnsCleanup)
+                        GameObjectHelper.RemoveLootContainer(lootTarget);
+                }
+                else
+                {
+                    PartyShopSession.Close();
+                    PartyShopSession = null;
+                }
 
                 lootTarget.OnInventoryClose();
                 lootTarget = null;
@@ -1556,9 +1576,25 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
                 return;
             }
 
+            // Shared shop stock is removal-only; all other inventory transfers are unchanged.
+            if (PartyShopSession != null && PartyShopSession.Pending) return;
+            if (PartyShopSession != null && shopShelfStealing && to == PartyShopSession.View)
+            { DaggerfallUI.AddHUDText("Cannot deposit items into a shared shop shelf."); return; }
             // Handle map items
-            if (item.IsOfTemplate(ItemGroups.MiscItems, (int)MiscItems.Map))
+            if (item.IsOfTemplate(ItemGroups.MiscItems, (int)MiscItems.Map) && (PartyShopSession == null || shopShelfStealing || (from != PartyShopSession.View && from != PartyShopSession.Basket)))
             {
+                if (PartyShopSession != null && shopShelfStealing && from == PartyShopSession.View && !partyShopTransferExecuting)
+                {
+                    var session = PartyShopSession;
+                    global::ShopSync.Consume(session, item, ok =>
+                    {
+                        if (PartyShopSession != session || uiManager.TopWindow != this) return;
+                        if (!ok) { CloseWindow(); return; }
+                        partyShopTaken = true;
+                        RecordLocationFromMap(item); from.RemoveItem(item); Refresh(false);
+                    });
+                    return;
+                }
                 RecordLocationFromMap(item);
                 from.RemoveItem(item);
                 Refresh(false);
@@ -1604,6 +1640,8 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
             bool controlPressed = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
             if (splitRequired || controlPressed)
             {
+                if (PartyShopSession != null && (from == PartyShopSession.View || to == PartyShopSession.View || from == PartyShopSession.Basket || to == PartyShopSession.Basket) && item.GetType() != typeof(DaggerfallUnityItem))
+                { DaggerfallUI.AddHUDText("Custom shop stacks must be taken whole."); return; }
                 if (allowSplitting && item.IsAStack())
                 {
                     stackItem = item;
@@ -1662,6 +1700,20 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         protected void DoTransferItem(DaggerfallUnityItem item, ItemCollection from, ItemCollection to, bool equip)
         {
+            if (PartyShopSession != null && shopShelfStealing && from == PartyShopSession.View && !partyShopTransferExecuting)
+            {
+                var session = PartyShopSession;
+                global::ShopSync.Consume(session, item, ok =>
+                {
+                    if (PartyShopSession != session || uiManager.TopWindow != this) return;
+                    if (!ok) { CloseWindow(); return; }
+                    partyShopTransferExecuting = true;
+                    partyShopTaken = true;
+                    try { DoTransferItem(item, from, to, equip); }
+                    finally { partyShopTransferExecuting = false; }
+                });
+                return;
+            }
             // When transferring gold to player simply add to player's gold count
             if (item.IsOfTemplate(ItemGroups.Currency, (int)Currency.Gold_pieces) && PlayerEntity.Items == to)
             {
@@ -1679,6 +1731,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
                 order = ItemCollection.AddPosition.Front;
 
             to.Transfer(item, from, order);
+            if (PartyShopSession != null && !shopShelfStealing && to == PartyShopSession.View) global::ShopSync.Reconcile(PartyShopSession);
             if (equip)
                 EquipItem(item);
             Refresh(false);
@@ -2129,6 +2182,9 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         protected virtual void RemoteItemListScroller_OnItemClick(DaggerfallUnityItem item, ActionModes actionMode)
         {
+            if (PartyShopSession != null && PartyShopSession.Pending) return;
+            if (PartyShopSession != null && shopShelfStealing && remoteItems == PartyShopSession.View && actionMode == ActionModes.Use)
+            { DaggerfallUI.AddHUDText("Take the item before using it."); return; }
             if (BeginNetworkLootAction(item, () => RemoteItemListScroller_OnItemClick(item, actionMode))) return;
             // Send click to quest system
             if (item.IsQuestItem)

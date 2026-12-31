@@ -12,16 +12,36 @@ using DaggerfallWorkshop.Game.Serialization;
 
 public class PositionMultiplayer : NetworkBehaviour
 {
-    // Mandatory server-only relevance metadata; never exposed through party HUD SyncVars.
-    public bool EnemyInterestLocationKnown { get; private set; }
+    // Mandatory gameplay identity. Replicated for owner-driven AI; independent of party HUD privacy.
+    [SyncVar] public bool EnemyInterestLocationKnown;
     public bool EnemyInterestBuildingAnchorValid { get; private set; }
     public int EnemyInterestBuildingAnchorX { get; private set; }
     public int EnemyInterestBuildingAnchorZ { get; private set; }
-    public PartyLocationState EnemyInterestState { get; private set; }
+    [SyncVar] public PartyLocationState EnemyInterestState;
     public string EnemyInterestDungeonId { get; private set; }
-    public int EnemyInterestBuildingKey { get; private set; }
+    [SyncVar] public int EnemyInterestBuildingKey;
     public string EnemyInterestRegion { get; private set; }
     public string EnemyInterestLocation { get; private set; }
+
+    public static bool LocalBuildingMatches(int map, int key)
+    {
+        var gm = GameManager.Instance;
+        var enter = gm != null ? gm.PlayerEnterExit : null;
+        if (enter == null || !enter.IsPlayerInsideBuilding || enter.IsPlayerInsideDungeon ||
+            gm.PlayerGPS == null || map < 0 || gm.PlayerGPS.CurrentMapID != map || key == 0) return false;
+        int localKey = enter.Interior != null ? enter.Interior.EntryDoor.buildingKey : 0;
+        if (localKey == 0) localKey = enter.BuildingDiscoveryData.buildingKey;
+        return key == localKey;
+    }
+
+    private bool DifferentBuilding()
+    {
+        if (!NetworkClient.active || isLocalPlayer || GameManager.Instance == null) return false;
+        var enter = GameManager.Instance.PlayerEnterExit;
+        if (enter == null) return false;
+        if (EnemyInterestState != PartyLocationState.BuildingInterior) return enter.IsPlayerInsideBuilding;
+        return !LocalBuildingMatches(NpcBuildingRevealMapID, EnemyInterestBuildingKey);
+    }
 
     public float hideDistance = 500;
     public float sendDistance = 50;
@@ -180,7 +200,7 @@ public class PositionMultiplayer : NetworkBehaviour
     float nextPropertyColliderScan;
     void UpdatePropertyVisibility()
     {
-        bool hidden = !global::MultiplayerPropertyManager.MatchesRemote(netId);
+        bool hidden = DifferentBuilding() || !global::MultiplayerPropertyManager.MatchesRemote(netId);
         if (hidden)
         {
             if (visual != null && visual.activeSelf) visual.SetActive(false);
@@ -260,8 +280,8 @@ public class PositionMultiplayer : NetworkBehaviour
         if (localEnterExit != null && localEnterExit.IsPlayerInside)
             return false;
 
-        if (PartyCurrentLocationState == PartyLocationState.BuildingInterior ||
-            PartyCurrentLocationState == PartyLocationState.DungeonInterior)
+        if (EnemyInterestState == PartyLocationState.BuildingInterior ||
+            EnemyInterestState == PartyLocationState.DungeonInterior)
             return false;
 
         // During dungeon-entry handoff the party-location SyncVar can lag behind the
@@ -300,7 +320,7 @@ public class PositionMultiplayer : NetworkBehaviour
 
     private bool IsRemoteWithinDfVisibilityDistance(float margin = 0f)
     {
-        if (!isLocalPlayer && !global::MultiplayerPropertyManager.MatchesRemote(netId)) return false;
+        if (DifferentBuilding() || (!isLocalPlayer && !global::MultiplayerPropertyManager.MatchesRemote(netId))) return false;
         // Saved-dungeon conversion can bind the live network dungeon before raw
         // PlayerGPS has settled to its exact entrance coordinate. Compare against
         // the same dungeon-aware local anchor used by coordinate publication, or
@@ -439,6 +459,68 @@ public class PositionMultiplayer : NetworkBehaviour
     public void ForceSendCurrentCoordinatesNow(string reason = "manual")
     {
         SendCurrentCoordinates(true, reason);
+    }
+
+    // Reuse the mandatory gameplay fields in the existing location message.
+    // The server sets them before applying any HUD sharing preference.
+    public void PublishGameplayLocationNow()
+    {
+        if (!isLocalPlayer || !NetworkClient.active) return;
+        CacheLocalReferences();
+        SendPartyLocationSnapshotIfChanged();
+    }
+
+    // Ordinary exterior FoeSpawners choose positions in the real local player's
+    // Unity frame. Do not let them use a destination frame with the previous
+    // town's polled MP coordinates, or compute positions before repositioning ends.
+    // Called only for a local player, never for a remote proxy/dedicated server.
+    public bool TryPrepareExteriorFoeSpawn(bool refreshCoordinates = true)
+    {
+        if (!isLocalPlayer || !NetworkClient.active)
+            return false;
+
+        CacheLocalReferences();
+        var enterExit = GameManager.Instance != null ? GameManager.Instance.PlayerEnterExit : null;
+        if (enterExit == null || enterExit.IsPlayerInside || playerTransform == null || gps == null)
+            return false;
+
+        // StreamingWorld writes the destination GPS and repositions the player
+        // during its update. Wait until terrain/location work and repositioning
+        // have completed. The spawner will retry without consuming a foe.
+        if (world == null || !world.isActiveAndEnabled || world.IsWorldUpdateRunning ||
+            world.IsRepositioningPlayer || networkDungeonCoordinateOverrideActive)
+            return false;
+
+        // Readiness can be checked before placement; only publish a coordinate
+        // update once a valid placement was actually found.
+        if (!refreshCoordinates)
+            return true;
+
+        int gpsX, gpsZ;
+        if (!TryGetCurrentGpsCoordinates(out gpsX, out gpsZ))
+            return false;
+
+        // Even when X/Z already match, the proxy transform may still be one
+        // FixedUpdate behind the real player (including its arrival height).
+        transform.position = playerTransform.position;
+        transform.rotation = playerTransform.rotation;
+
+        if (x != gpsX || z != gpsZ)
+        {
+            int oldX = x, oldZ = z;
+            // Host: update SyncVars now. Pure client: publish the same coordinates
+            // via the existing reliable command before requesting the spawn.
+            if (!SendCurrentCoordinates(true, "exterior-foe-spawn"))
+                return false;
+
+            // Limit the extra diagnostic to meaningful stale-coordinate jumps.
+            double dx = (double)x - oldX;
+            double dz = (double)z - oldZ;
+            if (dx * dx + dz * dz > 4000.0 * 4000.0)
+                Debug.Log($"[FoeSpawnPosition] Refreshed stale player DF coordinates net={netId} " +
+                    $"old={oldX}/{oldZ} new={x}/{z} playerUnity={transform.position}");
+        }
+        return true;
     }
 
     private bool SendCurrentCoordinates(bool force, string reason)
@@ -824,26 +906,11 @@ public class PositionMultiplayer : NetworkBehaviour
         {
             state = PartyLocationState.BuildingInterior;
 
-            // BuildingDiscoveryData is the authoritative saved identity for the current
-            // interior. Older saves can expose buildingKey == 0 until the player re-enters,
-            // so fall back to the live interior entry door when available. Zero remains
-            // "unknown" and is never accepted as a same-building match.
-            try { buildingKey = enterExit.BuildingDiscoveryData.buildingKey; }
-            catch { buildingKey = 0; }
+            // The live entry door identifies this transition. Saved discovery data
+            // can still describe the previous house during load/entry callbacks.
+            if (enterExit.Interior != null) buildingKey = enterExit.Interior.EntryDoor.buildingKey;
+            if (buildingKey == 0) buildingKey = enterExit.BuildingDiscoveryData.buildingKey;
 
-            if (buildingKey == 0)
-            {
-                try
-                {
-                    if (enterExit.Interior != null)
-                        buildingKey = enterExit.Interior.EntryDoor.buildingKey;
-                }
-                catch { buildingKey = 0; }
-            }
-
-            // The normal building-exit code retains the exterior door list and can
-            // calculate the same safe point immediately outside the door. Publish that
-            // point separately for party travel instead of reusing interior PlayerGPS x/z.
             buildingEntranceAnchorValid =
                 enterExit.TryGetCurrentBuildingExteriorArrivalWorldCoordinates(
                     out buildingEntranceAnchorX,
@@ -872,7 +939,7 @@ public class PositionMultiplayer : NetworkBehaviour
         // Exterior terrain, town platforms, castle stairs, and rooftops use the same
         // Unity Y elevation on every peer. Publish the PlayerAdvanced controller-centre
         // height only for exterior states. Interior and dungeon Y values are deliberately
-        // excluded because those spaces use temporary multiplayer vertical offsets.
+        // excluded because the arrival height is only valid outdoors.
         if ((state == PartyLocationState.ExteriorLocation || state == PartyLocationState.Wilderness) &&
             playerTransform != null)
         {
@@ -1328,3 +1395,4 @@ public class PositionMultiplayer : NetworkBehaviour
         z = _z;
     }
 }
+

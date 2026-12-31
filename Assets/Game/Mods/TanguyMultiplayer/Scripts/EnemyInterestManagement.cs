@@ -150,14 +150,7 @@ public sealed class EnemyInterestManagement : InterestManagement
         // Imported enemies can be networked before their block is parented/stamped.
         // Defer them rather than broadcasting a temporary unknown dungeon to everyone.
         if (world.isDungeonSpawn || entry.setup.isDungeonEnemy) return false;
-        if (world.isInteriorSpawn)
-        {
-            if (world.PresentationBuildingKey == 0) return true;
-            return player.EnemyInterestState == PositionMultiplayer.PartyLocationState.BuildingInterior &&
-                player.EnemyInterestBuildingKey == world.PresentationBuildingKey &&
-                player.EnemyInterestRegion == world.PresentationRegionName &&
-                player.EnemyInterestLocation == world.PresentationLocationName;
-        }
+        if (world.IsBuildingSpawn) return world.MatchesPlayerContext(player);
         if (player.EnemyInterestState == PositionMultiplayer.PartyLocationState.DungeonInterior ||
             player.EnemyInterestState == PositionMultiplayer.PartyLocationState.BuildingInterior) return false;
         if (!world.initialized || player.x == 0 || player.z == 0) return false;

@@ -45,6 +45,7 @@ namespace DaggerfallWorkshop.Game.Utility
         GameObject[] pendingFoeGameObjects;
         int pendingFoesSpawned = 0;
         bool spawnInProgress = false;
+        bool waitingForExteriorSpawnPosition = false;
 
         // Multiplayer compatibility for callers that use the vanilla two-step pattern:
         // CreateFoeSpawner(spawnCount: 0) -> CreateFoeGameObjects() -> SetFoeGameObjects().
@@ -171,8 +172,33 @@ else
                 return;
             }
 
+            // Ordinary network exterior spawners must place foes only after the
+            // local player and streamed world agree on the arrival coordinates.
+            // Leave single-player, interior/dungeon, externally supplied object
+            // placement and headless server paths unchanged.
+            PositionMultiplayer exteriorRequester = null;
+            if (NetworkClient.active && !externallySuppliedFoes)
+            {
+                var enterExit = GameManager.Instance != null ? GameManager.Instance.PlayerEnterExit : null;
+                if (enterExit != null && !enterExit.IsPlayerInside)
+                {
+                    var localPlayer = PlayerMultiplayer.GetLocalPlayer();
+                    exteriorRequester = localPlayer != null ? localPlayer.GetComponent<PositionMultiplayer>() : null;
+                    if (exteriorRequester == null || !exteriorRequester.TryPrepareExteriorFoeSpawn(refreshCoordinates: false))
+                    {
+                        if (!waitingForExteriorSpawnPosition)
+                            Debug.Log($"[FoeSpawnPosition] Waiting for exterior placement coordinates type={FoeType} remaining={pendingFoeGameObjects.Length - pendingFoesSpawned}");
+                        waitingForExteriorSpawnPosition = true;
+                        return;
+                    }
+                    if (waitingForExteriorSpawnPosition)
+                        Debug.Log($"[FoeSpawnPosition] Exterior placement ready type={FoeType} playerDF={exteriorRequester.x}/{exteriorRequester.z}");
+                    waitingForExteriorSpawnPosition = false;
+                }
+            }
+
             // Try placing foes near player
-            PlaceFoeFreely(pendingFoeGameObjects, MinDistance, MaxDistance);
+            PlaceFoeFreely(pendingFoeGameObjects, MinDistance, MaxDistance, exteriorRequester);
 
             if (spawnInProgress)
                 GameManager.Instance.RaiseOnEncounterEvent();
@@ -264,7 +290,8 @@ else
         }
 
         // Uses raycasts to find next spawn position just outside of player's field of view
-void PlaceFoeFreely(GameObject[] gameObjects, float minDistance = 5f, float maxDistance = 20f)
+void PlaceFoeFreely(GameObject[] gameObjects, float minDistance = 5f, float maxDistance = 20f,
+    PositionMultiplayer exteriorRequester = null)
 {
     // ------- CALLER-SUPPLIED OBJECTS: preserve the actual customized object -------
     // This branch is deliberately before the ordinary host/client FoeSpawner paths.
@@ -281,15 +308,32 @@ void PlaceFoeFreely(GameObject[] gameObjects, float minDistance = 5f, float maxD
         Vector3 testPoint;
         if (!TryFindSpawnPoint(out testPoint, minDistance, maxDistance))
             return;
+        if (exteriorRequester != null && !exteriorRequester.TryPrepareExteriorFoeSpawn())
+            return;
 
-        // Use your existing helper – on client this sends Cmd to host and returns null
-        GameObjectHelper.CreateFoeGameObjects(
-            testPoint,
-            FoeType,
-            1,
-            alliedToPlayer: AlliedToPlayer,
-            requesterLevel: GetEffectiveRequesterLevel()
-        );
+        if (exteriorRequester != null)
+        {
+            // Send the requester pose and DF coordinates from exactly the same
+            // local frame as the selected spawn point. The server may not yet
+            // have received/interpolated this player's new Unity transform.
+            var localPlayer = exteriorRequester.GetComponent<PlayerMultiplayer>();
+            if (localPlayer == null || !localPlayer.isLocalPlayer)
+                return;
+            localPlayer.CmdCreateExteriorFoeFromSnapshot(testPoint, FoeType, AlliedToPlayer,
+                GetEffectiveRequesterLevel(), exteriorRequester.x, exteriorRequester.z,
+                exteriorRequester.transform.position);
+        }
+        else
+        {
+            // Preserve the existing client path for building/dungeon spawners.
+            GameObjectHelper.CreateFoeGameObjects(
+                testPoint,
+                FoeType,
+                1,
+                alliedToPlayer: AlliedToPlayer,
+                requesterLevel: GetEffectiveRequesterLevel()
+            );
+        }
 
         pendingFoesSpawned++;
         if (pendingFoesSpawned >= (pendingFoeGameObjects?.Length ?? SpawnCount))
@@ -307,6 +351,8 @@ void PlaceFoeFreely(GameObject[] gameObjects, float minDistance = 5f, float maxD
     {
         Vector3 networkHostTestPoint;
         if (!TryFindSpawnPoint(out networkHostTestPoint, minDistance, maxDistance))
+            return;
+        if (exteriorRequester != null && !exteriorRequester.TryPrepareExteriorFoeSpawn())
             return;
 
         GameObject[] spawnedEnemies = GameObjectHelper.CreateFoeGameObjects(
@@ -332,7 +378,27 @@ void PlaceFoeFreely(GameObject[] gameObjects, float minDistance = 5f, float maxD
         // This prevents later settle/resnap helpers from having only Vector3.zero metadata.
         EnemyWorldPosition ewp = spawned.GetComponent<EnemyWorldPosition>();
         if (ewp != null)
+        {
             ewp.intendedSpawnPos = networkHostTestPoint;
+
+            // Bake the new exterior foe in the very frame where its placement
+            // was chosen. Start() can otherwise run after another player/GPS
+            // update, mixing the spawn pose with a different coordinate frame.
+            // Never overwrite an already initialized or explicitly retained actor.
+            if (exteriorRequester != null && exteriorRequester.isLocalPlayer &&
+                !ewp.initialized && !ewp.isInteriorSpawn && !ewp.isDungeonSpawn &&
+                !ewp.PreserveDistantExteriorCoordinates &&
+                ewp.requesterNetId == exteriorRequester.netId)
+            {
+                ewp.worldBakedFromRequester = true;
+                ewp.InitializeFromPlayer(exteriorRequester);
+                // One normal diagnostic per spawner, not one per foe in a large wave.
+                if (pendingFoesSpawned == 0)
+                    Debug.Log($"[FoeSpawnPosition] Host exterior bake type={FoeType} net={ewp.netId} " +
+                        $"playerDF={exteriorRequester.x}/{exteriorRequester.z} enemyDF={ewp.worldX}/{ewp.worldZ} " +
+                        $"playerUnity={exteriorRequester.transform.position} enemyUnity={spawned.transform.position}");
+            }
+        }
 
         pendingFoesSpawned++;
         if (pendingFoesSpawned >= (pendingFoeGameObjects?.Length ?? SpawnCount))

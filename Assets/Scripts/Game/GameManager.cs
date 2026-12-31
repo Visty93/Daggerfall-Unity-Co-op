@@ -868,6 +868,7 @@ namespace DaggerfallWorkshop.Game
                 return true;
 
             global::EnemyWorldPosition world = enemy.GetComponent<global::EnemyWorldPosition>();
+            if (world != null && world.HasBuildingIdentity) return world.MatchesLocalContext();
             // A real dungeon parent can identify imported enemies even before the
             // server has stamped their presentation ID.
             DaggerfallDungeon enemyDungeon = enemy.GetComponentInParent<DaggerfallDungeon>();

@@ -391,6 +391,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
             // Initialise remote items
             remoteItems = (WindowMode == WindowModes.Repair) ? PlayerEntity.OtherItems : merchantItems;
             remoteTargetType = RemoteTargetTypes.Merchant;
+            if (PartyShopSession != null) { PartyShopSession.Basket = basketItems; PartyShopSession.Changed = () => Refresh(false); }
 
             // Clear wagon button state
             if (wagonButton != null)
@@ -405,6 +406,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
         public override void OnPop()
         {
             ClearSelectedItems();
+            if (PartyShopSession != null) { PartyShopSession.Close(); PartyShopSession = null; }
         }
 
         public override void Refresh(bool refreshPaperDoll = true)
@@ -597,6 +599,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
                         UnequipItem(item);
                 }
                 remoteItems.TransferAll(basketItems);
+                global::ShopSync.Reconcile(PartyShopSession);
             }
             else if (WindowMode == WindowModes.Repair)
             {   // Return all items not actively being repaired.
@@ -776,6 +779,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         protected override void LocalItemListScroller_OnItemClick(DaggerfallUnityItem item, ActionModes actionMode)
         {
+            if (PartyShopSession != null && PartyShopSession.Pending) return;
             // Handle click based on action & mode
             if (actionMode == ActionModes.Select || actionMode == ActionModes.Remove)
             {
@@ -800,7 +804,10 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
                         if (UsingWagon)                             // Allows player to get & equip stuff from cart while purchasing.
                             TransferItem(item, localItems, PlayerEntity.Items, CanCarryAmount(item), equip: !item.IsAStack());
                         else if (actionMode == ActionModes.Remove && basketItems.Contains(item))    // Allows clearing individual items
+                        {
                             TransferItem(item, basketItems, remoteItems);
+                            if (PartyShopSession != null) { global::ShopSync.Reconcile(PartyShopSession); Refresh(false); }
+                        }
                         else if (actionMode == ActionModes.Select)  // Allows player to equip and unequip while purchasing.
                             EquipItem(item);
                         break;
@@ -835,6 +842,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         protected override void RemoteItemListScroller_OnItemClick(DaggerfallUnityItem item, ActionModes actionMode)
         {
+            if (PartyShopSession != null && PartyShopSession.Pending) return;
             // Handle click based on action
             if (actionMode == ActionModes.Select || actionMode == ActionModes.Remove)
             {
@@ -906,6 +914,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         private void DoSteal()
         {
+            if (PartyShopSession != null && PartyShopSession.Pending) return;
             if (WindowMode == WindowModes.Buy && cost > 0)
             {
                 // Calculate the weight of all items picked from shelves, then get chance of shoplifting success.
@@ -915,6 +924,23 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
                 if (Dice100.FailedRoll(chanceBeingDetected))
                 {
+                    if (PartyShopSession != null)
+                    {
+                        var session = PartyShopSession;
+                        global::ShopSync.Consume(session, basketItems, ok =>
+                        {
+                            if (PartyShopSession != session || uiManager.TopWindow != this) return;
+                            if (ok)
+                            {
+                                DaggerfallUI.AddHUDText(TextManager.Instance.GetLocalizedText("stealSuccess"), 2);
+                                RaiseOnTradeHandler(basketItems.GetNumItems(), 0);
+                                PlayerEntity.Items.TransferAll(basketItems);
+                                PlayerEntity.TallyCrimeGuildRequirements(true, 1);
+                            }
+                            CloseWindow();
+                        });
+                        return;
+                    }
                     DaggerfallUI.AddHUDText(TextManager.Instance.GetLocalizedText("stealSuccess"), 2);
                     RaiseOnTradeHandler(basketItems.GetNumItems(), 0);
                     PlayerEntity.Items.TransferAll(basketItems);
@@ -953,6 +979,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         private void DoModeAction()
         {
+            if (PartyShopSession != null && PartyShopSession.Pending) return;
             // Identify using spell or trade
             if (usingIdentifySpell)
             {
@@ -1019,6 +1046,7 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         private void ClearButton_OnMouseClick(BaseScreenComponent sender, Vector2 position)
         {
+            if (PartyShopSession != null && PartyShopSession.Pending) return;
             DaggerfallUI.Instance.PlayOneShot(SoundClips.ButtonClick);
             ClearSelectedItems();
             Refresh();
@@ -1026,6 +1054,32 @@ namespace DaggerfallWorkshop.Game.UserInterfaceWindows
 
         protected virtual void ConfirmTrade_OnButtonClick(DaggerfallMessageBox sender, DaggerfallMessageBox.MessageBoxButtons messageBoxButton)
         {
+            if (WindowMode == WindowModes.Buy && PartyShopSession != null && messageBoxButton == DaggerfallMessageBox.MessageBoxButtons.Yes)
+            {
+                if (PartyShopSession.Pending) return;
+                int quotedPrice = GetTradePrice();
+                if (PlayerEntity.GetGoldAmount() < quotedPrice || basketItems.Count == 0) { sender.CloseWindow(); return; }
+                sender.CloseWindow();
+                var session = PartyShopSession;
+                // No gold or personal inventory changes before authoritative stock consumption.
+                global::ShopSync.Consume(session, basketItems, ok =>
+                {
+                    if (PartyShopSession != session || uiManager.TopWindow != this) return;
+                    if (ok && PlayerEntity.GetGoldAmount() >= quotedPrice)
+                    {
+                        PlayerEntity.DeductGoldAmount(quotedPrice);
+                        RaiseOnTradeHandler(basketItems.GetNumItems(), quotedPrice);
+                        PlayerEntity.Items.TransferAll(basketItems);
+                        DaggerfallUI.Instance.PlayOneShot(SoundClips.GoldPieces);
+                        PlayerEntity.TallySkill(DFCareer.Skills.Mercantile, 1);
+                        Refresh();
+                        // The confirmation box is already closed; vanilla keeps the trade window open.
+                        return;
+                    }
+                    CloseWindow();
+                });
+                return;
+            }
             bool receivedLetterOfCredit = false;
             if (messageBoxButton == DaggerfallMessageBox.MessageBoxButtons.Yes)
             {

@@ -302,6 +302,7 @@ namespace DaggerfallWorkshop.Game
         // Shared MP simulation predicate for motor, senses, and attack logic.
         // Networked enemies have ONE simulator; never require observer sensing for combat.
         private DynamicEnemyAuthority combatAuthority;
+        private EnemyWorldPosition movementWorld;
 
         public bool ShouldSimulateCombat()
         {
@@ -356,6 +357,16 @@ namespace DaggerfallWorkshop.Game
             }
             if (actorIdentity == null || actorIdentity.netId == 0)
                 return true;
+
+            // Stop immediately on the departing owner's machine, before the next server
+            // authority tick. Its local interior floor may already have been unloaded.
+            if (combatAuthority == null) combatAuthority = GetComponent<DynamicEnemyAuthority>();
+            if (NetworkClient.active && (combatAuthority == null ||
+                (combatAuthority.PersistentOwnerPlayerNetId == 0 && !combatAuthority.HasLocalOwnershipClaim)))
+            {
+                if (movementWorld == null) movementWorld = GetComponent<EnemyWorldPosition>();
+                if (movementWorld != null && !movementWorld.isDungeonSpawn && !movementWorld.MatchesLocalContext()) return false;
+            }
 
             // Explicit dungeon stress fixture: exercise normal observer branches
             // without inventing a client connection or disabling native components.
@@ -565,7 +576,7 @@ namespace DaggerfallWorkshop.Game
         {
             senses = GetComponent<EnemySenses>();
             controller = GetComponent<CharacterController>();
-            mobile = GetComponentInChildren<MobileUnit>();
+            mobile = GetComponentInChildren<MobileUnit>(true);
             myCollider = gameObject.GetComponent<Collider>();
             cachedNetworkIdentity = GetComponent<NetworkIdentity>();
 
@@ -764,7 +775,7 @@ public IEnumerator EnsureEnemyEntityIsSet()
             if (entityBehaviour == null)
                 entityBehaviour = GetComponent<DaggerfallEntityBehaviour>();
             if (mobile == null)
-                mobile = GetComponentInChildren<MobileUnit>();
+                mobile = GetComponentInChildren<MobileUnit>(true);
 
             if (entityBehaviour == null || entityBehaviour.Entity == null || mobile == null || !mobile.IsSetup)
                 return;
@@ -852,7 +863,7 @@ public IEnumerator EnsureEnemyEntityIsSet()
             if (entityBehaviour == null)
                 entityBehaviour = GetComponent<DaggerfallEntityBehaviour>();
             if (mobile == null)
-                mobile = GetComponentInChildren<MobileUnit>();
+                mobile = GetComponentInChildren<MobileUnit>(true);
 
             if (entityBehaviour == null || entityBehaviour.Entity == null || entityBehaviour.Entity.CurrentHealth <= 0)
                 return;
@@ -2778,6 +2789,9 @@ if (senses.Target != null)
         /// </summary>
         void UpdateToIdleOrMoveAnim()
         {
+            // A remote billboard may already be hidden when the motor starts.
+            if (mobile == null) mobile = GetComponentInChildren<MobileUnit>(true);
+            if (mobile == null || !mobile.IsSetup) return;
             if (!mobile.IsPlayingOneShot())
             {
                 // Rotation is done at classic update rate, so check at classic update rate

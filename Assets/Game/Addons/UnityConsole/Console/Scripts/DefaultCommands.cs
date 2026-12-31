@@ -88,6 +88,7 @@ namespace Wenzil.Console
         void Start()
         {
             NetworkDungeonGrid.RegisterCommands();
+            ConsoleCommandsDatabase.RegisterCommand("mp_worldstate", "Show local world simulation and sync status (read-only)", "mp_worldstate [region index]", global::WorldStateCatcher.ConsoleStatus);
             ConsoleCommandsDatabase.RegisterCommand(QuitCommand.name, QuitCommand.description, QuitCommand.usage, QuitCommand.Execute);
             ConsoleCommandsDatabase.RegisterCommand(HelpCommand.name, HelpCommand.description, HelpCommand.usage, HelpCommand.Execute);
             ConsoleCommandsDatabase.RegisterCommand(LoadCommand.name, LoadCommand.description, LoadCommand.usage, LoadCommand.Execute);

@@ -59,30 +59,9 @@ namespace DaggerfallWorkshop.Game
                 return false;
             var world = guard.GetComponent<EnemyWorldPosition>();
             var position = player.GetComponent<PositionMultiplayer>();
-            if (world == null || position == null || world.isDungeonSpawn ||
-                position.PartyCurrentLocationState == PositionMultiplayer.PartyLocationState.DungeonInterior)
-                return false;
-            bool inside = position.PartyCurrentLocationState == PositionMultiplayer.PartyLocationState.BuildingInterior;
-            // The local host has direct access to the actual interior while its
-            // presentation SyncVars may still be catching up.
-            if (player.isLocalPlayer && NetworkClient.active && GameManager.Instance != null)
-            {
-                var enterExit = GameManager.Instance.PlayerEnterExit;
-                if (enterExit != null)
-                {
-                    if (enterExit.IsPlayerInsideDungeon) return false;
-                    inside = enterExit.IsPlayerInsideBuilding;
-                }
-            }
-            if (inside != world.isInteriorSpawn) return false;
-            if (inside)
-            {
-                if (world.PresentationBuildingKey == 0 || position.PartyBuildingKey == 0 ||
-                    world.PresentationBuildingKey != position.PartyBuildingKey ||
-                    world.PresentationRegionName != position.PartyRegionName ||
-                    world.PresentationLocationName != position.PartyLocationName) return false;
-            }
-            return true;
+            if (world == null || position == null || world.isDungeonSpawn) return false;
+            if (player.isLocalPlayer && NetworkClient.active) return world.MatchesLocalContext();
+            return world.MatchesPlayerContext(position);
         }
 
         public static bool IsInGuardRange(SetupDemoEnemy guard, PlayerMultiplayer player, float radius, bool allowDefeated = false)
@@ -274,8 +253,7 @@ namespace DaggerfallWorkshop.Game
                 if (world.isInteriorSpawn)
                 {
                     if (pos.EnemyInterestState != PositionMultiplayer.PartyLocationState.BuildingInterior) continue;
-                    if (pos.EnemyInterestBuildingKey == 0 || pos.EnemyInterestBuildingKey == world.PresentationBuildingKey ||
-                        pos.PartyBuildingKey == world.PresentationBuildingKey)
+                    if (pos.EnemyInterestBuildingKey == 0 || world.MatchesPlayerContext(pos))
                         return true;
                 }
                 else if (pos.EnemyInterestState == PositionMultiplayer.PartyLocationState.ExteriorLocation ||

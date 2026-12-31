@@ -460,9 +460,15 @@ namespace DaggerfallWorkshop.Game.Entity
             uint currentDay = gameMinutes / 1440;
             int daysPast = (int)(currentDay - lastDay);
 
+            // Share only the background simulation, not local character timers.
+            bool runWorldSimulation = global::WorldStateCatcher.ShouldRunLocalSimulation;
             if (daysPast > 0)
             {
-                FormulaHelper.UpdateRegionalPrices(ref regionData, daysPast);
+                if (runWorldSimulation)
+                {
+                    FormulaHelper.UpdateRegionalPrices(ref regionData, daysPast);
+                    global::WorldStateCatcher.MarkSimulationUpdate(daysPast, 0, 0);
+                }
                 GameManager.Instance.WeatherManager.SetClimateWeathers();
                 GameManager.Instance.WeatherManager.UpdateWeatherFromClimateArray = true;
                 RemoveExpiredRentedRooms();
@@ -479,7 +485,14 @@ namespace DaggerfallWorkshop.Game.Entity
 
                 // Update faction powers
                 if (((i + lastGameMinutes) % 10080) == 0) // 7 days
-                    RegionPowerAndConditionsUpdate(false);
+                {
+                    if (runWorldSimulation)
+                    {
+                        RegionPowerAndConditionsUpdate(false);
+                        global::WorldStateCatcher.MarkSimulationUpdate(0, 1, 0);
+                    }
+                    else GameManager.Instance.TalkManager.RefreshLocalQuestRumors();
+                }
 
                 // Update regional conditions
                 // In classic this version of the function is called within the conditional for the above, when both
@@ -487,7 +500,12 @@ namespace DaggerfallWorkshop.Game.Entity
                 // I'm pretty sure it was supposed to be every 38 days.
                 if (((i + lastGameMinutes) % 54720) == 0) // 38 days
                 {
-                    RegionPowerAndConditionsUpdate(true);
+                    if (runWorldSimulation)
+                    {
+                        RegionPowerAndConditionsUpdate(true);
+                        global::WorldStateCatcher.MarkSimulationUpdate(0, 0, 1);
+                    }
+                    else GameManager.Instance.TalkManager.RefreshLocalQuestRumors();
                     StartRacialOverrideQuest(false);
                 }
 
@@ -2893,3 +2911,4 @@ private static void BuildGuardRingAroundPlayer(Transform player, int count, out 
         #endregion
     }
 }
+

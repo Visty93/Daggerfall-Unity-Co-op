@@ -40,6 +40,11 @@ public class SpriteMultiplayer : MonoBehaviour
     bool isAttacking = false;
     Coroutine checkCoroutine = null;
 
+    // Visual-only: retain at most one recent hit during an attack. Never
+    // accumulate a queue of hurt reactions or delay real combat input.
+    const float RemoteHurtMaxAge = 0.5f;
+    float pendingRemoteHurtUntil = -1f;
+
     // Remote footsteps are presentation only. Never publish sounds or surface state.
     const float RemoteStepDistance = 2.5f; // PlayerFootsteps default walk/run distance.
     const float RemoteGroundTolerance = 0.35f;
@@ -80,6 +85,402 @@ public class SpriteMultiplayer : MonoBehaviour
     bool baseLocalPositionCaptured = false;
     MobileTypes lastAppliedType = (MobileTypes)(-999);
     int lastAppliedGender = -999;
+
+    ulong ownVisualSettings;
+    uint ownMetalVisual,appliedMetalVisual;
+    uint ownCustomSkinVisual;
+    bool ownCharacterFace;
+    bool ownCharacterSkin;
+    int ownSkinRace=-1;
+    string ownFaceArchive;
+    int ownFaceIndex=-1,faceRevision,appliedFaceRevision=-1,loadedFaceRevision=-1;
+    PlayerSpriteFace.Portrait spritePortrait;
+    Renderer tintedRenderer;
+    Material tintedMaterial;
+    MaterialPropertyBlock originalTintBlock, workingTintBlock;
+    Texture2D originalDyeTexture, dyedAtlas, failedDyeTexture;
+    PlayerSpritePackedAppearance packedAppearance;
+    PlayerSpriteNativeFrames nativeAppearance;
+    Texture2D nativeDisplayed, nativeFailureSource;
+    int nativeDisplayedIndex=-1,nativeMissingViews;
+    float nextPortraitRetry;
+    static readonly int MainDyeSTProperty=Shader.PropertyToID("_MainTex_ST");
+    PlayerSpriteImportedCloth importedCloth;
+    MobileUnit reportedAppearanceBridge;
+    Material reportedFullAlbedoEmission;
+    PlayerAssets.RemoteSpriteArtworkMode lastArtworkMode;
+    PlayerSpriteFace.Portrait importedPortrait;
+    string importedPortraitArchive;
+    int importedPortraitIndex=-1;
+    ulong appliedDyeVisual, failedDyeVisual;
+    static readonly int MainDyeTextureProperty = Shader.PropertyToID("_MainTex");
+
+    public void SetOwnVisualSettings(ulong value,bool face,string archive,int faceIndex,bool skin,int race,uint metal,uint customSkin)
+    {
+        value = PlayerVisualOptions.ValidateVisual(value);
+        if (face != ownCharacterFace || (face &&
+            (ownFaceArchive != archive || ownFaceIndex != faceIndex)))
+        {
+            ownCharacterFace=face;
+            ownFaceArchive=archive;
+            ownFaceIndex=faceIndex;
+            faceRevision++;
+            loadedFaceRevision=-1;
+            spritePortrait=null;
+            nextPortraitRetry=0f;
+            failedDyeTexture=null;
+            PlayerAppearanceDiagnostics.Trace("[PlayerAppearance] TEST62 received face="+face+" archive="+archive+
+                " index="+faceIndex+" race="+race);
+        }
+        customSkin=PlayerVisualOptions.ValidateCustomSkinVisual(customSkin);
+        if(skin!=ownCharacterSkin || (skin&&race!=ownSkinRace) || ownCustomSkinVisual!=customSkin)
+        {
+            ownCharacterSkin=skin;
+            ownSkinRace=race;
+            ownCustomSkinVisual=customSkin;
+            int previousFaceRevision=faceRevision;
+            faceRevision++;
+            // Skin sliders recolor the cached atlas, not the portrait itself.
+            if(loadedFaceRevision==previousFaceRevision)loadedFaceRevision=faceRevision;
+            failedDyeTexture=null;
+        }
+        metal=PlayerVisualOptions.ValidateMetalVisual(metal);
+        if(metal!=ownMetalVisual)
+        {
+            ownMetalVisual=metal;
+            failedDyeTexture=null;
+        }
+        if (value == ownVisualSettings) return;
+        ulong previous = ownVisualSettings;
+        ownVisualSettings = value;
+        if ((previous & 63UL) != (value & 63UL) && HasUsableProfile() &&
+            !horseMounted && !IsLycanthropeVisualActive && !downedVisualActive)
+            ApplyCurrentProfile();
+    }
+
+    PlayerSpriteFace.Portrait ResolveRequestedPortrait(bool imported)
+    {
+        if(!ownCharacterFace)return null;
+        if(loadedFaceRevision!=faceRevision||
+            (spritePortrait==null&&Time.realtimeSinceStartup>=nextPortraitRetry))
+        {
+            bool first=loadedFaceRevision!=faceRevision;
+            var previous=spritePortrait;
+            spritePortrait=PlayerSpriteFace.LoadStock(ownFaceArchive,ownFaceIndex);
+            if(spritePortrait==null&&!imported)
+                spritePortrait=PlayerSpriteFace.Load(ownFaceArchive,ownFaceIndex);
+            loadedFaceRevision=faceRevision;
+            nextPortraitRetry=Time.realtimeSinceStartup+2f;
+            if(previous!=spritePortrait)appliedFaceRevision=-1;
+            if(first||(previous==null&&spritePortrait!=null))
+                PlayerAppearanceDiagnostics.Trace("[PlayerAppearance] TEST62 portrait "+ownFaceArchive+" "+ownFaceIndex+
+                    " loaded="+(spritePortrait!=null)+" calibrated="+(spritePortrait!=null&&spritePortrait.HalfSpec!=null));
+        }
+        return imported&&spritePortrait!=null&&spritePortrait.HalfSpec==null?null:spritePortrait;
+    }
+
+    MobileUnit ResolveVisibleMobile()
+    {
+        var proxy=sprite as VanillaEnhancedMultiplayerMobileProxy;
+        if(proxy==null)return sprite;
+        DaggerfallEnemy enemy=VanillaEnhancedMultiplayerCompat.FindPlayerDaggerfallEnemy(
+            GetComponentInParent<NetworkIdentity>(),this,proxy);
+        MobileUnit actual=enemy!=null ? enemy.MobileUnit : null;
+        return actual==proxy ? null : actual;
+    }
+
+    void LateUpdate()
+    {
+        if (Mirror.DfuDedicatedServerOptions.Requested ||
+            SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null)
+        {
+            RestoreSpriteTint();
+            return;
+        }
+        var artwork=PlayerAssets.RemoteSpriteArtwork;
+        if(lastArtworkMode!=artwork)
+        {
+            lastArtworkMode=artwork;
+            nativeFailureSource=null;
+            RestoreSpriteTint();
+            loadedFaceRevision=-1;
+            spritePortrait=null;
+            failedDyeTexture=null;
+        }
+        if(artwork==PlayerAssets.RemoteSpriteArtworkMode.OriginalClass)
+        {
+            RestoreSpriteTint();
+            return;
+        }
+        bool stockArt=artwork==PlayerAssets.RemoteSpriteArtworkMode.VanillaCustom;
+        if(stockArt)
+        {
+            PlayerMultiplayer viewerTarget=GetComponentInParent<PlayerMultiplayer>();
+            if(viewerTarget==null||viewerTarget.isLocalPlayer||!HasUsableProfile())
+            {
+                RestoreSpriteTint();
+                return;
+            }
+        }
+        // The VE animation bridge is a disabled DaggerfallMobileUnit proxy.
+        // Enemy and animation calls are forwarded, but MobileUnit.Summary is
+        // non-virtual: the proxy's imported-texture summary is not the
+        // visible unit's summary. Resolve the real unit for appearance only.
+        var proxy = sprite as VanillaEnhancedMultiplayerMobileProxy;
+        MobileUnit appearanceUnit = ResolveVisibleMobile();
+        Renderer renderer = appearanceUnit != null ? appearanceUnit.GetComponent<Renderer>() : null;
+        Material material = renderer != null ? renderer.sharedMaterial : null;
+        Texture2D source = material != null ? material.mainTexture as Texture2D : null;
+        if (horseMounted || IsLycanthropeVisualActive ||
+            downedVisualActive || renderer == null || material == null || source == null ||
+            (!stockArt && !PlayerVisualOptions.HasAnyDye(ownVisualSettings) && !ownCharacterFace && !ownCharacterSkin && ownMetalVisual==0) ||
+            lastAppliedGender < 0)
+        {
+            RestoreSpriteTint();
+            return;
+        }
+
+        int archive = PlayerSpriteDye.ArchiveFor(appearanceUnit.Enemy, lastAppliedGender);
+        var imported = appearanceUnit.Summary.ImportedTextures;
+        if (proxy != null && reportedAppearanceBridge != appearanceUnit)
+        {
+            reportedAppearanceBridge = appearanceUnit;
+            PlayerAppearanceDiagnostics.Trace("[PlayerAppearance] TEST55 real mobile: " + appearanceUnit.GetType().FullName +
+                ", archive " + archive + ", imported=" + imported.HasImportedTextures +
+                ", texture=" + source.name + " (" + source.width + "x" + source.height + ")" +
+                ", _MainTex=" + material.HasProperty(MainDyeTextureProperty) + ".");
+        }
+        if(imported.HasImportedTextures&&imported.IsEmissive&&
+            material.HasProperty("_EmissionMap")&&material.GetTexture("_EmissionMap")==source&&
+            reportedFullAlbedoEmission!=material)
+        {
+            reportedFullAlbedoEmission=material;
+            PlayerAppearanceDiagnostics.Trace("[PlayerAppearance] TEST60 archive "+archive+
+                " uses the actual albedo as its full-frame emission map ("+source.name+").");
+        }
+        // Reuse the actual imported texture, with the original TEST53
+        // cloth path and TEST56's guarded source-grid projections.
+        if (imported.HasImportedTextures)
+        {
+            RestoreVanillaSpriteTint();
+            if (!PlayerSpriteDye.IsSupportedArchive(archive))
+            {
+                if (importedCloth != null) importedCloth.Reset();
+                return;
+            }
+            if (paperdollVisualActive || !renderer.enabled || renderer.forceRenderingOff ||
+                !renderer.gameObject.activeInHierarchy ||
+                (!stockArt&&!renderer.isVisible))
+            {
+                // Don't bind GPU appearance or bake offscreen replacements.
+                // Retain the completed fallback cache for the next visible pose.
+                if (importedCloth != null) importedCloth.Pause();
+                return;
+            }
+            if (ownCharacterFace && (importedPortraitArchive!=ownFaceArchive || importedPortraitIndex!=ownFaceIndex))
+            {
+                importedPortrait=PlayerSpriteFace.LoadStock(ownFaceArchive,ownFaceIndex);
+                importedPortraitArchive=ownFaceArchive; importedPortraitIndex=ownFaceIndex;
+            }
+            Color32? importedSkin=PlayerSpriteSkin.ResolveTone(ownCharacterSkin,ownSkinRace,ownCustomSkinVisual);
+            float importedStrength=ownCustomSkinVisual==0 ? 1f : PlayerVisualOptions.VisualSkinStrength(ownCustomSkinVisual);
+            uint importedMetal=PlayerSpriteMetalMasks.Supports(archive) ? ownMetalVisual : 0u;
+            bool ve=appearanceUnit.GetType().FullName=="VillainVariety.VillainVarietyMobileUnit";
+            if (importedCloth == null) importedCloth = new PlayerSpriteImportedCloth();
+            importedCloth.Apply(renderer, material, source, imported.Albedo, appearanceUnit.Summary.AnimStateRecord,
+                archive, ownVisualSettings, importedMetal, importedSkin, importedStrength,
+                ownCharacterFace ? importedPortrait : null, ve, stockArt);
+            return;
+        }
+        if (importedCloth != null) importedCloth.Reset();
+        // An unknown replacement's atlas must not receive vanilla masks.
+        if (proxy != null && !stockArt)
+        {
+            RestoreVanillaSpriteTint();
+            return;
+        }
+        Color32? skinTone=PlayerSpriteSkin.Supports(archive) ?
+            PlayerSpriteSkin.ResolveTone(ownCharacterSkin,ownSkinRace,ownCustomSkinVisual):null;
+        float skinStrength=ownCustomSkinVisual==0?1f:PlayerVisualOptions.VisualSkinStrength(ownCustomSkinVisual);
+        uint metalVisual=PlayerSpriteMetalMasks.Supports(archive) ? ownMetalVisual : 0u;
+        if(!skinTone.HasValue && !ownCharacterFace && !PlayerVisualOptions.HasAnyDye(ownVisualSettings) && metalVisual==0)
+        {
+            RestoreSpriteTint();
+            return;
+        }
+        // Only DFU's ordinary vanilla-human atlas; never substitute a texture
+        // replacement, dragon, mount, corpse, paperdoll, or shared material.
+        if (!PlayerSpriteDye.IsSupportedArchive(archive) ||
+            !material.name.StartsWith("TEXTURE." + archive.ToString("000") + " [Atlas]", System.StringComparison.Ordinal) ||
+            !material.HasProperty(MainDyeTextureProperty))
+        {
+            RestoreSpriteTint();
+            return;
+        }
+
+        // Keep a valid dyed atlas while the ordinary sprite is merely hidden by
+        // distance culling or the paperdoll hotkey. No new dye work when hidden.
+        if (paperdollVisualActive || !renderer.enabled || renderer.forceRenderingOff)
+        {
+            if (tintedRenderer != null && (tintedRenderer != renderer || originalDyeTexture != source))
+                RestoreSpriteTint();
+            return;
+        }
+
+        var requestedPortrait=ResolveRequestedPortrait(false);
+        bool nativeWanted=requestedPortrait!=null&&requestedPortrait.HalfSpec!=null&&nativeFailureSource!=source;
+        if(nativeAppearance!=null&&!nativeWanted)RestoreVanillaSpriteTint();
+        if (failedDyeTexture == source && failedDyeVisual == ownVisualSettings) return;
+        if (tintedRenderer != renderer || tintedMaterial != material || originalDyeTexture != source)
+        {
+            RestoreSpriteTint();
+            tintedRenderer = renderer;
+            tintedMaterial = material;
+            originalDyeTexture = source;
+            if (originalTintBlock == null) originalTintBlock = new MaterialPropertyBlock();
+            renderer.GetPropertyBlock(originalTintBlock);
+            // Another system already controls this renderer's albedo.
+            if (originalTintBlock.GetTexture(MainDyeTextureProperty) != null)
+            {
+                failedDyeTexture = source; failedDyeVisual = ownVisualSettings;
+                RestoreSpriteTint();
+                return;
+            }
+        }
+
+        if(nativeWanted)
+        {
+            try
+            {
+                if(dyedAtlas!=null)
+                {
+                    RestoreVanillaSpriteTint();
+                    // Next LateUpdate will capture the restored renderer and
+                    // construct the native cache. No shared material changes.
+                    return;
+                }
+                if(nativeAppearance==null)
+                {
+                    var layout=appearanceUnit.Summary;
+                    nativeAppearance=new PlayerSpriteNativeFrames(source,archive,layout.AtlasRects,layout.AtlasIndices);
+                }
+                if(workingTintBlock==null)workingTintBlock=new MaterialPropertyBlock();
+                renderer.GetPropertyBlock(workingTintBlock);
+                var current=workingTintBlock.GetTexture(MainDyeTextureProperty);
+                if(current!=null&&current!=nativeDisplayed)
+                {
+                    RestoreVanillaSpriteTint();
+                    nativeFailureSource=source;
+                    return;
+                }
+                if(appliedDyeVisual!=ownVisualSettings||appliedMetalVisual!=metalVisual||appliedFaceRevision!=faceRevision)
+                {
+                    if(nativeDisplayed!=null&&current==nativeDisplayed)
+                        renderer.SetPropertyBlock(originalTintBlock==null||originalTintBlock.isEmpty?null:originalTintBlock);
+                    nativeDisplayed=null;nativeDisplayedIndex=-1;
+                    nativeAppearance.ClearFrames();
+                    appliedDyeVisual=ownVisualSettings;appliedMetalVisual=metalVisual;appliedFaceRevision=faceRevision;
+                }
+                var mf=renderer.GetComponent<MeshFilter>();
+                PlayerSpriteNativeFrames.View view;
+                if(mf==null||!nativeAppearance.TryGetView(mf.sharedMesh,ownVisualSettings,requestedPortrait,
+                    skinTone,metalVisual,skinStrength,out view))
+                {
+                    // A temporarily missing quad must not show a stale pose.
+                    if(nativeDisplayed!=null)
+                    {
+                        renderer.GetPropertyBlock(workingTintBlock);
+                        if(workingTintBlock.GetTexture(MainDyeTextureProperty)==nativeDisplayed)
+                            renderer.SetPropertyBlock(originalTintBlock==null||originalTintBlock.isEmpty?null:originalTintBlock);
+                    }
+                    nativeDisplayed=null;nativeDisplayedIndex=-1;
+                    if(++nativeMissingViews>=12)
+                        throw new System.InvalidOperationException("No matching stock mesh UV after 12 rendered updates.");
+                    return;
+                }
+                nativeMissingViews=0;
+                renderer.GetPropertyBlock(workingTintBlock);
+                if(nativeDisplayedIndex!=view.Index||nativeDisplayed!=view.Texture||
+                    workingTintBlock.GetTexture(MainDyeTextureProperty)!=view.Texture)
+                {
+                    workingTintBlock.SetTexture(MainDyeTextureProperty,view.Texture);
+                    workingTintBlock.SetVector(MainDyeSTProperty,view.ScaleOffset);
+                    renderer.SetPropertyBlock(workingTintBlock);
+                    nativeDisplayed=view.Texture;nativeDisplayedIndex=view.Index;
+                }
+                return;
+            }
+            catch(System.Exception ex)
+            {
+                nativeFailureSource=source;
+                RestoreVanillaSpriteTint();
+                Debug.LogWarning("[PlayerAppearance] TEST62 native face fallback: "+ex.Message);
+                return; // the existing packed path remains available next tick
+            }
+        }
+
+        if (appliedDyeVisual == ownVisualSettings && appliedMetalVisual==metalVisual && appliedFaceRevision==faceRevision && dyedAtlas != null) return;
+        try
+        {
+            if (packedAppearance == null)
+            {
+                var layout = appearanceUnit.Summary;
+                packedAppearance = new PlayerSpritePackedAppearance(
+                    source, archive, layout.AtlasRects, layout.AtlasIndices);
+            }
+            Texture2D result = packedAppearance.Apply(dyedAtlas, ownVisualSettings,
+                requestedPortrait, skinTone, metalVisual, skinStrength);
+            if (result==null)
+            {
+                failedDyeTexture=source; failedDyeVisual=ownVisualSettings;
+                RestoreSpriteTint();
+                return;
+            }
+            dyedAtlas=result;
+            if (workingTintBlock == null) workingTintBlock = new MaterialPropertyBlock();
+            renderer.GetPropertyBlock(workingTintBlock);
+            workingTintBlock.SetTexture(MainDyeTextureProperty, dyedAtlas);
+            renderer.SetPropertyBlock(workingTintBlock);
+            appliedDyeVisual = ownVisualSettings;
+            appliedMetalVisual=metalVisual;
+            appliedFaceRevision=faceRevision;
+        }
+        catch (System.Exception ex)
+        {
+            failedDyeTexture = source; failedDyeVisual = ownVisualSettings;
+            RestoreSpriteTint();
+            Debug.LogWarning("[PlayerAppearance] Precolored atlas unavailable for archive " + archive + ": " + ex.Message);
+        }
+    }
+
+    void RestoreSpriteTint()
+    {
+        if (importedCloth != null) importedCloth.Reset();
+        RestoreVanillaSpriteTint();
+    }
+
+    void RestoreVanillaSpriteTint()
+    {
+        if(tintedRenderer!=null&&(dyedAtlas!=null||nativeDisplayed!=null))
+        {
+            if(workingTintBlock==null)workingTintBlock=new MaterialPropertyBlock();
+            tintedRenderer.GetPropertyBlock(workingTintBlock);
+            var active=workingTintBlock.GetTexture(MainDyeTextureProperty);
+            if((dyedAtlas!=null&&active==dyedAtlas)||(nativeDisplayed!=null&&active==nativeDisplayed))
+                tintedRenderer.SetPropertyBlock(originalTintBlock==null||originalTintBlock.isEmpty?null:originalTintBlock);
+        }
+        if(nativeAppearance!=null)nativeAppearance.Dispose();
+        nativeAppearance=null;nativeDisplayed=null;nativeDisplayedIndex=-1;nativeMissingViews=0;
+        if (dyedAtlas != null) Destroy(dyedAtlas);
+        dyedAtlas = null;
+        originalDyeTexture = null;
+        packedAppearance = null;
+        tintedRenderer = null;
+        tintedMaterial = null;
+        appliedDyeVisual = 0UL;
+        appliedMetalVisual=0u;
+        appliedFaceRevision=-1;
+    }
 
     bool horseMounted = false;
     int lastMountedArchive = -1;
@@ -155,6 +556,8 @@ public class SpriteMultiplayer : MonoBehaviour
 
     void OnDisable()
     {
+        pendingRemoteHurtUntil = -1f;
+        RestoreSpriteTint();
         ResetRemoteFootsteps();
         footstepWaterCacheDungeon = null;
         footstepWaterCacheBlock = -1;
@@ -168,12 +571,14 @@ public class SpriteMultiplayer : MonoBehaviour
     // Check() uses scaled time. Stop audio even when a pause freezes that coroutine.
     void Update()
     {
+        TryPlayPendingRemoteHurt();
         if (remoteRidingAudioObject != null && GameManager.IsGamePaused)
             StopRemoteRidingAudio();
     }
 
     void OnDestroy()
     {
+        RestoreSpriteTint();
         if (remoteRidingAudioObject != null)
             Destroy(remoteRidingAudioObject);
     }
@@ -268,6 +673,7 @@ public class SpriteMultiplayer : MonoBehaviour
             return;
         }
 
+        pendingRemoteHurtUntil = -1f;
         lycanthropeVisualState = state;
         lycanthropeIdleFrozen = false;
 
@@ -298,6 +704,7 @@ public class SpriteMultiplayer : MonoBehaviour
         if (horseMounted == mounted)
             return;
 
+        pendingRemoteHurtUntil = -1f;
         horseMounted = mounted;
         if (!mounted)
             StopRemoteRidingAudio();
@@ -322,6 +729,7 @@ public class SpriteMultiplayer : MonoBehaviour
         if (!IsLycanthropeVisualActive || sprite == null || DaggerfallUnity.Instance == null)
             return;
 
+        RestoreSpriteTint();
         MobileTypes beastType =
             lycanthropeVisualState == 1 ? MobileTypes.Werewolf : MobileTypes.Wereboar;
 
@@ -357,6 +765,114 @@ public class SpriteMultiplayer : MonoBehaviour
             ApplyDownedCorpseVisual();
     }
 
+    // DFU reuses the MobileUnitSummary when changing enemy artwork. Its
+    // mobile texture loader ORs the previous IsEmissive flag with the new
+    // archive's emission texture, and falls back to the entire albedo when
+    // an emission map is missing. A glowing mage can therefore leave the
+    // following non-emissive Archer glowing with its unmodified skin colors.
+    // Reset just this remote standard mobile's imported metadata immediately
+    // before native profile setup. Do not edit DFU, VE, DREAM, the texture
+    // cache, source textures, or other NPC mobile units.
+    static readonly System.Reflection.FieldInfo MobileSummaryField=
+        typeof(MobileUnit).GetField("summary",System.Reflection.BindingFlags.Instance|
+            System.Reflection.BindingFlags.NonPublic);
+
+    bool ResetImportedMetadataForProfile(MobileUnit unit,
+        out DaggerfallWorkshop.Utility.AssetInjection.MobileBillboardImportedTextures previous)
+    {
+        previous=default(DaggerfallWorkshop.Utility.AssetInjection.MobileBillboardImportedTextures);
+        if(unit==null||unit.GetType()!=typeof(DaggerfallMobileUnit)||
+            !NetworkClient.active||Mirror.DfuDedicatedServerOptions.Requested)return false;
+        PlayerMultiplayer player=GetComponentInParent<PlayerMultiplayer>();
+        if(player==null||player.isLocalPlayer)return false;
+        var state=unit.Summary;
+        previous=state.ImportedTextures;
+        if(!previous.HasImportedTextures&&!previous.IsEmissive&&
+            previous.Albedo==null&&previous.EmissionMaps==null)return false;
+        if(MobileSummaryField==null||MobileSummaryField.FieldType!=typeof(MobileUnit.MobileUnitSummary))
+        {
+            Debug.LogWarning("[PlayerAppearance] TEST60 could not find the standard mobile summary; leaving imported metadata unchanged.");
+            return false;
+        }
+        try
+        {
+            state.ImportedTextures=default(DaggerfallWorkshop.Utility.AssetInjection.MobileBillboardImportedTextures);
+            MobileSummaryField.SetValue(unit,state);
+            return true;
+        }
+        catch(System.Exception ex)
+        {
+            Debug.LogWarning("[PlayerAppearance] TEST60 imported state reset skipped: "+ex.Message);
+            return false;
+        }
+    }
+
+    void ApplyFreshRemoteProfile(MobileTypes newType,MobileGender mobileGender)
+    {
+        MobileUnit previousUnit=null;
+        DaggerfallWorkshop.Utility.AssetInjection.MobileBillboardImportedTextures oldImported=
+            default(DaggerfallWorkshop.Utility.AssetInjection.MobileBillboardImportedTextures);
+        bool cleared=false;
+        int previousId=-1;
+        try
+        {
+            previousUnit=demoEnemy.GetMobileBillboardChild();
+            if(previousUnit!=null)
+            {
+                previousId=previousUnit.Enemy.ID;
+                cleared=ResetImportedMetadataForProfile(previousUnit,out oldImported);
+            }
+        }
+        catch(System.Exception ex)
+        {
+            Debug.LogWarning("[PlayerAppearance] TEST60 imported reset preparation skipped: "+ex.Message);
+        }
+        try
+        {
+            demoEnemy.ApplyEnemySettings(newType,MobileReactions.Passive,mobileGender,0,true);
+        }
+        catch
+        {
+            // Recover only if setup failed before changing the old identity
+            // and before supplying a new imported frame array.
+            if(cleared&&previousUnit!=null&&previousUnit.Enemy.ID==previousId)
+            {
+                try
+                {
+                    var state=previousUnit.Summary;
+                    if(!state.ImportedTextures.HasImportedTextures&&state.ImportedTextures.Albedo==null)
+                    {
+                        state.ImportedTextures=oldImported;
+                        MobileSummaryField.SetValue(previousUnit,state);
+                    }
+                }
+                catch(System.Exception ex)
+                {
+                    Debug.LogWarning("[PlayerAppearance] TEST60 old imported state recovery skipped: "+ex.Message);
+                }
+            }
+            throw;
+        }
+        if(cleared)
+        {
+            try
+            {
+                MobileUnit actual=demoEnemy.GetMobileBillboardChild();
+                if(actual!=null)
+                {
+                    var current=actual.Summary.ImportedTextures;
+                    PlayerAppearanceDiagnostics.Trace("[PlayerAppearance] TEST60 profile "+newType+" "+mobileGender+
+                        ": imported="+oldImported.HasImportedTextures+" -> "+current.HasImportedTextures+
+                        ", emissive="+oldImported.IsEmissive+" -> "+current.IsEmissive+".");
+                }
+            }
+            catch(System.Exception ex)
+            {
+                Debug.LogWarning("[PlayerAppearance] TEST60 profile diagnostic skipped: "+ex.Message);
+            }
+        }
+    }
+
     private void ApplyCurrentProfile(bool force = false)
     {
         if (!HasUsableProfile())
@@ -365,21 +881,28 @@ public class SpriteMultiplayer : MonoBehaviour
         if (controller == null)
             controller = GetComponent<CharacterController>();
 
-        MobileTypes newType = getCorrectType(job);
-        MobileGender mobileGender = (gender == 0 ? MobileGender.Male : MobileGender.Female);
+        int customFamily = (!horseMounted && !IsLycanthropeVisualActive)
+            ? PlayerVisualOptions.VisualFamily(ownVisualSettings) : 0;
+        MobileTypes newType = customFamily > 0
+            ? PlayerVisualOptions.TypeForFamily(customFamily - 1) : GetCorrectType(job);
+        int visualGender = customFamily > 0
+            ? PlayerVisualOptions.VisualGender(ownVisualSettings, gender) : gender;
+        MobileGender mobileGender = (visualGender == 0 ? MobileGender.Male : MobileGender.Female);
 
         // Avoid re-applying the same enemy settings every time PlayerAssets refreshes.
         // Dismounting uses force=true because the DaggerfallMobileUnit currently contains
         // a mounted visual even though the underlying job/gender did not change.
-        if (!force && newType == lastAppliedType && gender == lastAppliedGender)
+        if (!force && newType == lastAppliedType && visualGender == lastAppliedGender)
         {
             RestoreBaseLocalPosition();
             return;
         }
 
+        pendingRemoteHurtUntil = -1f;
+        RestoreSpriteTint();
         type = newType;
         lastAppliedType = newType;
-        lastAppliedGender = gender;
+        lastAppliedGender = visualGender;
         lastMountedArchive = -1;
         mountedIdleFrozen = false;
         lycanthropeIdleFrozen = false;
@@ -388,8 +911,9 @@ public class SpriteMultiplayer : MonoBehaviour
             sprite.FreezeAnims = false;
 
         if (demoEnemy != null)
-            demoEnemy.ApplyEnemySettings(type, MobileReactions.Passive, mobileGender, 0, true);
+            ApplyFreshRemoteProfile(type, mobileGender);
 
+        ConfigureFemaleSpellswordBowVisual();
         if (sprite != null)
             sprite.ChangeEnemyState(MobileStates.Idle);
 
@@ -419,6 +943,7 @@ public class SpriteMultiplayer : MonoBehaviour
         if (!HasUsableProfile() || sprite == null || DaggerfallUnity.Instance == null)
             return;
 
+        RestoreSpriteTint();
         int mountedArchive = GetMountedArchive(job, gender);
         if (mountedArchive <= 0)
         {
@@ -580,6 +1105,7 @@ public class SpriteMultiplayer : MonoBehaviour
         if (downedVisualActive == downed)
             return;
 
+        pendingRemoteHurtUntil = -1f;
         downedVisualActive = downed;
         if (downed)
             StopRemoteRidingAudio();
@@ -1373,22 +1899,218 @@ public class SpriteMultiplayer : MonoBehaviour
         if (aud != null)
             aud.PlayOneShot(bowSound);
 
-        // Keep the mounted pose until horse ranged frames are explicitly verified.
-        // Native werewolf/wereboar mobiles also have no ranged attack animation.
-        if (lastMountedArchive > 0 || IsLycanthropeVisualActive)
-            return;
-
-        if (sprite != null)
-            sprite.ChangeEnemyState(MobileStates.RangedAttack1);
+        // Preserve the actual bow sound, but do not simulate a different action
+        // when this selected sprite family has no real bow pose.
+        PlayRemoteHumanRangedVisual(false);
     }
 
-    public void playHurt()
+    // The existing player-spell cosmetic RPC owns sound, impact and missile
+    // presentation. This method only starts the appropriate body animation.
+    public void playSpell()
     {
-        // Do not change the existing human-player hurt presentation. This helper is only
-        // for transformed remote players, driven by the already-synchronized MP health.
-        if (downedVisualActive || !IsLycanthropeVisualActive || sprite == null)
+        PlayRemoteHumanRangedVisual(true);
+    }
+
+    // Route the selected *visual archive*, not the real character career:
+    // custom sprite mode and actual class sprite mode share this mapping.
+    // These are the reviewed original motion sets; native RangedAttack1
+    // does not necessarily mean a bow (six archive variants show casting).
+    private static bool TryGetRemoteHumanRangedState(int archive, bool spell, out MobileStates state)
+    {
+        state = MobileStates.Idle;
+        switch (archive)
+        {
+            case 475: // Female spellsword: casting (20–24), bow (25–29).
+            case 489: // Female battlemage/nightblade.
+            case 490: // Male battlemage/nightblade.
+                state = spell ? MobileStates.Spell : MobileStates.RangedAttack2;
+                return true;
+            case 476: // Male spellsword has no bow records.
+            case 485: // Mage/healer.
+            case 486:
+                if (!spell) return false;
+                state = MobileStates.Spell;
+                return true;
+            case 477: // Sorcerer artwork is bow-only, despite the class name.
+            case 478:
+            case 479: // Rogue/assassin.
+            case 480:
+            case 481: // Archer/ranger.
+            case 482:
+            case 483: // Bard/burglar/acrobat/thief.
+            case 484:
+            case 487: // Monk/barbarian/warrior/knight.
+            case 488:
+                if (spell) return false;
+                state = MobileStates.RangedAttack1;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // The native animation setter assumes the corresponding state table
+    // AND its frame sequence exist. Check all five facing records before
+    // starting a one-shot, including texture replacement record counts.
+    private bool RemoteRangedFramesAvailable(int firstRecord, int[] sequence, bool allowArrowMarker)
+    {
+        MobileUnit actual=ResolveVisibleMobile();
+        if (actual == null || !actual.IsSetup || sequence == null ||
+            sequence.Length == 0 || sequence[0] < 0)
+            return false;
+        int[] counts = actual.Summary.RecordFrames;
+        if (counts == null || counts.Length < firstRecord + 5)
+            return false;
+        int minimum = int.MaxValue;
+        var imported=actual.Summary.ImportedTextures;
+        bool checkReplacement=sprite is VanillaEnhancedMultiplayerMobileProxy && imported.HasImportedTextures;
+        for (int record = firstRecord; record < firstRecord + 5; record++)
+        {
+            minimum = Mathf.Min(minimum, counts[record]);
+            if(checkReplacement)
+            {
+                if(imported.Albedo==null || record>=imported.Albedo.Length || imported.Albedo[record]==null)
+                    return false;
+                minimum=Mathf.Min(minimum,imported.Albedo[record].Length);
+            }
+        }
+        if (minimum <= 0)
+            return false;
+        for (int i = 0; i < sequence.Length; i++)
+        {
+            int frame = sequence[i];
+            if (frame == -1 && allowArrowMarker && i > 0 && i < sequence.Length - 1 &&
+                sequence[i + 1] >= 0)
+                continue;
+            if (frame < 0 || frame >= minimum)
+                return false;
+            if(checkReplacement)
+                for(int r=firstRecord;r<firstRecord+5;r++)
+                    if(imported.Albedo[r][frame]==null)return false;
+        }
+        return true;
+    }
+
+    private void ConfigureFemaleSpellswordBowVisual()
+    {
+        // Classic NPCs share HasRangedAttack2=false for both Spellsword
+        // genders because the male archive 476 lacks records 25–29.
+        // The female 475 stock archive actually contains a full bow set.
+        // Enable the unused native animation ONLY on this remote player's
+        // visual mobile instance. Do not edit EnemyBasics, SetupDemoEnemy,
+        // entity careers, gameplay flags, mods or any network state.
+        MobileUnit actual=ResolveVisibleMobile();
+        if (!NetworkClient.active || Mirror.DfuDedicatedServerOptions.Requested ||
+            horseMounted || IsLycanthropeVisualActive || downedVisualActive ||
+            actual == null || !actual.IsSetup ||
+            lastAppliedGender != 1 || actual.Summary.ImportedTextures.HasImportedTextures ||
+            sprite is VanillaEnhancedMultiplayerMobileProxy || DaggerfallUnity.Instance == null)
+            return;
+        PlayerMultiplayer player = GetComponentInParent<PlayerMultiplayer>();
+        if (player == null || player.isLocalPlayer)
+            return;
+        MobileEnemy visualEnemy = sprite.Enemy;
+        if (PlayerSpriteDye.ArchiveFor(visualEnemy, lastAppliedGender) != 475 ||
+            visualEnemy.HasRangedAttack2 ||
+            !RemoteRangedFramesAvailable(25, visualEnemy.RangedAttackAnimFrames, true))
             return;
 
+        // As with the existing mounted visual setup, SetEnemy receives a
+        // copy of the visual definition, never the underlying game entity.
+        visualEnemy.HasRangedAttack2 = true;
+        sprite.SetEnemy(DaggerfallUnity.Instance, visualEnemy, MobileReactions.Passive,
+            sprite.ClassicSpawnDistanceType);
+    }
+
+    private void PlayRemoteHumanRangedVisual(bool spell)
+    {
+        // Ordinary visible remote on-foot sprite only. A paperdoll, mounted
+        // fallback, beast, corpse, hidden proxy or Dragon Rider replacement
+        // must not acquire one of these humanoid one-shot animations.
+        if (!CanPlayRemoteHumanHurt() || paperdollVisualActive)
+            return;
+        MobileUnit actual=ResolveVisibleMobile();
+        Renderer renderer = actual!=null ? actual.GetComponent<Renderer>() : null;
+        if (renderer == null || !renderer.enabled || renderer.forceRenderingOff ||
+            !renderer.gameObject.activeInHierarchy)
+            return;
+
+        MobileEnemy visualEnemy = actual.Enemy;
+        int archive = PlayerSpriteDye.ArchiveFor(visualEnemy, lastAppliedGender);
+        MobileStates state;
+        if (!TryGetRemoteHumanRangedState(archive, spell, out state))
+            return;
+
+        if (state == MobileStates.Spell)
+        {
+            if (!visualEnemy.HasSpellAnimation ||
+                !RemoteRangedFramesAvailable(20, visualEnemy.SpellAnimFrames, false))
+                return;
+        }
+        else
+        {
+            bool second = state == MobileStates.RangedAttack2;
+            if (!(second ? visualEnemy.HasRangedAttack2 : visualEnemy.HasRangedAttack1) ||
+                !RemoteRangedFramesAvailable(second ? 25 : 20, visualEnemy.RangedAttackAnimFrames, true))
+                return;
+        }
+
+        // Match the existing attack event semantics. A fresh action can
+        // replace a hurt pose; the existing pending-hurt logic still defers
+        // new hits until the native one-shot has finished (or expires).
+        // Leave the native freeze flag untouched, as the old bow path did.
+        sprite.ChangeEnemyState(state);
+    }
+
+    private bool CanPlayRemoteHumanHurt()
+    {
+        // Only ordinary on-foot class sprites have verified humanoid hurt records.
+        // Mounted/dragon visuals and the existing beast path are not changed here.
+        if (!NetworkClient.active || Mirror.DfuDedicatedServerOptions.Requested ||
+            !isActiveAndEnabled || !HasUsableProfile() || downedVisualActive ||
+            horseMounted || lastMountedArchive > 0 || IsLycanthropeVisualActive || lastAppliedGender<0)
+            return false;
+        MobileUnit actual=ResolveVisibleMobile();
+        return actual!=null && actual.isActiveAndEnabled && actual.IsSetup &&
+            PlayerSpriteDye.IsSupportedArchive(PlayerSpriteDye.ArchiveFor(actual.Enemy,lastAppliedGender));
+    }
+
+    private void TryPlayPendingRemoteHurt()
+    {
+        if (pendingRemoteHurtUntil < 0f)
+            return;
+
+        if (Time.unscaledTime > pendingRemoteHurtUntil || !CanPlayRemoteHumanHurt())
+        {
+            pendingRemoteHurtUntil = -1f;
+            return;
+        }
+
+        // Wait for the native attack/cast animation to complete of its own accord.
+        // Repeated damage during Hurt itself must not extend or restart it.
+        if (sprite.IsPlayingOneShot())
+            return;
+
+        pendingRemoteHurtUntil = -1f;
+        StartRemoteHurt();
+    }
+
+    private void StartRemoteHurt()
+    {
+        if (!IsLycanthropeVisualActive && sprite is VanillaEnhancedMultiplayerMobileProxy)
+        {
+            MobileUnit actual=ResolveVisibleMobile();
+            int[] counts=actual!=null ? actual.Summary.RecordFrames : null;
+            if(counts==null||counts.Length<15)return;
+            var imported=actual.Summary.ImportedTextures;
+            for(int r=10;r<15;r++)
+            {
+                if(counts[r]<=0)return;
+                if(imported.HasImportedTextures && (imported.Albedo==null || r>=imported.Albedo.Length ||
+                    imported.Albedo[r]==null || imported.Albedo[r].Length==0 ||
+                    imported.Albedo[r][0]==null))return;
+            }
+        }
         if (sprite.FreezeAnims)
             sprite.FreezeAnims = false;
 
@@ -1397,7 +2119,38 @@ public class SpriteMultiplayer : MonoBehaviour
         sprite.ChangeEnemyState(MobileStates.Hurt);
     }
 
-    MobileTypes getCorrectType(string s)
+    public void playHurt()
+    {
+        // Called by the existing health SyncVar hook on nonfatal health loss.
+        if (downedVisualActive || sprite == null)
+            return;
+
+        // Preserve the old werewolf/wereboar hurt behaviour exactly.
+        if (IsLycanthropeVisualActive)
+        {
+            StartRemoteHurt();
+            return;
+        }
+
+        if (!CanPlayRemoteHumanHurt())
+            return;
+
+        if (sprite.EnemyState == MobileStates.Hurt)
+            return;
+
+        // Do not interrupt an attack (or any other non-hurt one-shot).
+        // If a fresh hit arrives, replace the pending reaction's expiry.
+        if (sprite.IsPlayingOneShot())
+        {
+            pendingRemoteHurtUntil = Time.unscaledTime + RemoteHurtMaxAge;
+            return;
+        }
+
+        pendingRemoteHurtUntil = -1f;
+        StartRemoteHurt();
+    }
+
+    internal static MobileTypes GetCorrectType(string s)
     {
         switch (s){
             case "Spellsword":

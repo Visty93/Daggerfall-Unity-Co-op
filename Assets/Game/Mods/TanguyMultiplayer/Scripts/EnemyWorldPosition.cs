@@ -11,6 +11,7 @@ public class EnemyWorldPosition : NetworkBehaviour
     [SyncVar] public string PresentationDungeonInstanceId = string.Empty;
     [SyncVar] public PositionMultiplayer.PartyLocationState PresentationLocationState = PositionMultiplayer.PartyLocationState.Unknown;
     [SyncVar] public int PresentationBuildingKey;
+    [SyncVar] public int PresentationMapId = -1;
     [SyncVar] public string PresentationRegionName = string.Empty;
     [SyncVar] public string PresentationLocationName = string.Empty;
 
@@ -21,6 +22,7 @@ public class EnemyWorldPosition : NetworkBehaviour
         PresentationLocationState = PositionMultiplayer.PartyLocationState.DungeonInterior;
         PresentationDungeonInstanceId = dungeon.DungeonInstanceId;
         PresentationBuildingKey = 0;
+        PresentationMapId = -1;
         PresentationRegionName = PresentationLocationName = string.Empty;
     }
 
@@ -28,6 +30,8 @@ public class EnemyWorldPosition : NetworkBehaviour
     {
         if (dungeon)
         {
+            PresentationMapId = -1;
+            PresentationBuildingKey = 0;
             var parentDungeon = useParent ? GetComponentInParent<DaggerfallWorkshop.DaggerfallDungeon>() : null;
             if (parentDungeon != null && !string.IsNullOrEmpty(parentDungeon.DungeonInstanceId))
             {
@@ -36,27 +40,78 @@ public class EnemyWorldPosition : NetworkBehaviour
             }
             // An already-stamped stationary enemy keeps its own instance identity.
             if (!string.IsNullOrEmpty(PresentationDungeonInstanceId)) return;
-            if (source != null && source.PartyCurrentLocationState == PositionMultiplayer.PartyLocationState.DungeonInterior &&
-                !string.IsNullOrEmpty(source.PartyDungeonInstanceId))
+            if (source != null && source.EnemyInterestState == PositionMultiplayer.PartyLocationState.DungeonInterior &&
+                !string.IsNullOrEmpty(source.EnemyInterestDungeonId))
             {
-                PresentationDungeonInstanceId = source.PartyDungeonInstanceId;
+                PresentationDungeonInstanceId = source.EnemyInterestDungeonId;
                 PresentationLocationState = PositionMultiplayer.PartyLocationState.DungeonInterior;
             }
             return;
         }
         PresentationDungeonInstanceId = string.Empty;
         PresentationBuildingKey = 0;
+        PresentationMapId = -1;
         PresentationRegionName = PresentationLocationName = string.Empty;
         PresentationLocationState = PositionMultiplayer.PartyLocationState.Unknown;
         if (interior && source != null &&
-            source.PartyCurrentLocationState == PositionMultiplayer.PartyLocationState.BuildingInterior &&
-            source.PartyBuildingKey != 0)
+            source.EnemyInterestState == PositionMultiplayer.PartyLocationState.BuildingInterior &&
+            source.EnemyInterestBuildingKey != 0)
         {
             PresentationLocationState = PositionMultiplayer.PartyLocationState.BuildingInterior;
-            PresentationBuildingKey = source.PartyBuildingKey;
-            PresentationRegionName = source.PartyRegionName;
-            PresentationLocationName = source.PartyLocationName;
+            PresentationBuildingKey = source.EnemyInterestBuildingKey;
+            PresentationMapId = source.NpcBuildingRevealMapID;
+            PresentationRegionName = source.EnemyInterestRegion;
+            PresentationLocationName = source.EnemyInterestLocation;
         }
+    }
+
+    // The address is shared across parties and across NPC and owned versions of a house.
+    public bool IsBuildingSpawn => isInteriorSpawn && !isDungeonSpawn;
+    public bool HasBuildingIdentity => IsBuildingSpawn && PresentationMapId >= 0 && PresentationBuildingKey != 0;
+
+    public bool MatchesPlayerContext(PositionMultiplayer player)
+    {
+        if (player == null || !player.EnemyInterestLocationKnown) return false;
+        bool playerInside = player.EnemyInterestState == PositionMultiplayer.PartyLocationState.BuildingInterior;
+        if (!IsBuildingSpawn)
+            return !playerInside && (isDungeonSpawn || player.EnemyInterestState != PositionMultiplayer.PartyLocationState.DungeonInterior);
+        return HasBuildingIdentity && playerInside && PresentationMapId == player.NpcBuildingRevealMapID &&
+            PresentationBuildingKey == player.EnemyInterestBuildingKey;
+    }
+
+    public bool MatchesLocalContext()
+    {
+        var gm = GameManager.Instance;
+        var enter = gm != null ? gm.PlayerEnterExit : null;
+        if (enter == null) return false;
+        if (!IsBuildingSpawn) return !enter.IsPlayerInsideBuilding && (isDungeonSpawn || !enter.IsPlayerInsideDungeon);
+        return HasBuildingIdentity && PositionMultiplayer.LocalBuildingMatches(PresentationMapId, PresentationBuildingKey);
+    }
+
+    // Shared by sensing and damage paths, including PlayerAdvanced's physical body.
+    // Only building boundaries are added here; existing dungeon/quest rules remain.
+    public static bool CanInteract(GameObject source, GameObject target)
+    {
+        if ((!NetworkServer.active && !NetworkClient.active) || source == null || target == null) return true;
+        var from = source.GetComponentInParent<EnemyWorldPosition>();
+        var to = target.GetComponentInParent<EnemyWorldPosition>();
+        if (from != null && to != null)
+        {
+            if (!from.IsBuildingSpawn && !to.IsBuildingSpawn) return true;
+            return from.HasBuildingIdentity && to.HasBuildingIdentity &&
+                from.PresentationMapId == to.PresentationMapId && from.PresentationBuildingKey == to.PresentationBuildingKey;
+        }
+        var world = from != null ? from : to;
+        if (world == null) return true;
+        var other = from != null ? target : source;
+        var player = other.GetComponentInParent<PositionMultiplayer>();
+        if (player != null)
+        {
+            if (player.isLocalPlayer && NetworkClient.active) return world.MatchesLocalContext();
+            return world.MatchesPlayerContext(player);
+        }
+        // Non-network local actors share the locally loaded scene, including PlayerAdvanced.
+        return world.MatchesLocalContext();
     }
 
     [SyncVar] public int worldX;
@@ -457,6 +512,8 @@ public class EnemyWorldPosition : NetworkBehaviour
         isInteriorSpawn = isInterior;
         requesterNetId = requester;
         CapturePresentationContext(FindRequesterPosition(), false, isInterior);
+        if (isInterior && !HasBuildingIdentity)
+            Debug.LogWarning("[InteriorIdentity] Missing building identity at spawn: " + name + " requester=" + requester);
         // worldBakedFromRequester stays false until we actually use requester to bake.
     }
 
@@ -547,7 +604,7 @@ public class EnemyWorldPosition : NetworkBehaviour
     [Server]
     private void PromoteSetupDungeonFlagIfPresent()
     {
-        if (isDungeonSpawn)
+        if (isDungeonSpawn || HasBuildingIdentity)
             return;
 
         SetupDemoEnemy setup = GetComponent<SetupDemoEnemy>();
@@ -595,7 +652,8 @@ public class EnemyWorldPosition : NetworkBehaviour
         PromoteSetupDungeonFlagIfPresent();
 
         PositionMultiplayer chosen = FindRequesterPosition();
-        CapturePresentationContext(chosen, isDungeonSpawn, isInteriorSpawn);
+        if (!IsBuildingSpawn || !HasBuildingIdentity)
+            CapturePresentationContext(chosen, isDungeonSpawn, isInteriorSpawn);
 
         // Dungeon enemies are in artificial underground Unity space. Their X/Z DF coords
         // should start at the dungeon requester/entrance anchor, not at requester + local dungeon offset.
@@ -791,13 +849,22 @@ public class EnemyWorldPosition : NetworkBehaviour
 
     public void InitializeFromPlayer(PositionMultiplayer position)
     {
-        if (initialized || position == null)
+        if (initialized || position == null) return;
+        InitializeFromPositionSnapshot(position.x, position.z, position.transform.position);
+    }
+
+    // Initial bake using a single coherent player frame. The snapshot can be
+    // captured by a remote requester before the server's NetworkTransform catches
+    // up. Existing callers continue to use InitializeFromPlayer().
+    public void InitializeFromPositionSnapshot(int requesterWorldX, int requesterWorldZ, Vector3 requesterUnityPosition)
+    {
+        if (initialized)
             return;
 
-        playerWorldX = position.x;
-        playerWorldZ = position.z;
+        playerWorldX = requesterWorldX;
+        playerWorldZ = requesterWorldZ;
 
-        playerUnityPosition = position.transform.position;
+        playerUnityPosition = requesterUnityPosition;
         spawnEnemyUnityPosition = transform.position;
 
         Vector3 offset = NormalizeExteriorUnityOffset(spawnEnemyUnityPosition - playerUnityPosition);
@@ -909,7 +976,7 @@ public class EnemyWorldPosition : NetworkBehaviour
 
             // A dormant retained actor has no physical movement. Keep its logical
             // position stable while the host streams/rebases distant terrain.
-            if (PreserveDistantExteriorCoordinates)
+            if (PreserveDistantExteriorCoordinates || (!isInteriorSpawn && !isDungeonSpawn))
             {
                 var retentionAuthority = GetComponent<DynamicEnemyAuthority>();
                 if (retentionAuthority != null && retentionAuthority.IsAuthorityDeactivatedForRetention)
@@ -1071,4 +1138,5 @@ public class EnemyWorldPosition : NetworkBehaviour
                   $"X={playerWorldX},Z={playerWorldZ} + d({offsetX},{offsetZ}) => enemy X={worldX},Z={worldZ} (isInterior={isInteriorSpawn}, requester={requesterNetId})");
     }
 }
+
 

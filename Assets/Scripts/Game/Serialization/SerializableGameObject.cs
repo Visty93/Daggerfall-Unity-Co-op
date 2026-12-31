@@ -261,11 +261,11 @@ namespace DaggerfallWorkshop.Game.Serialization
         public int savedDungeonMapId;
 
         // Multiplayer building-interior save/recovery metadata.
-        // These interiors are not networked, but while MP is active they are deliberately
-        // spawned below the exterior world by PlayerEnterExit. This flag lets SP load
-        // recreate that same temporary offset so the saved player/enemy positions line up.
+        // Legacy multiplayer saves used lowered buildings. Normalize once before restoration.
         public bool savedInsideMultiplayerInterior;
         public float savedMultiplayerInteriorYOffset;
+        // Distinguishes new zero-offset MP saves from old saves where zero meant -250.
+        public bool unshiftedBuildingInterior;
 
         // Runtime-only load safety flag. This is set after deserializing when a dungeon save
         // must be restored to exterior during an active MP session. It prevents

@@ -22,6 +22,9 @@ public class MPCorpseLocalCuller : MonoBehaviour
     [SerializeField] private bool isDungeonSpawn;
 
     private string dungeonInstanceId;
+    private bool isBuildingSpawn;
+    private int buildingMapId = -1;
+    private int buildingKey;
     private string replayArea;
     private double replayWorldX, replayWorldZ;
     private float replayExteriorY;
@@ -42,6 +45,11 @@ public class MPCorpseLocalCuller : MonoBehaviour
         replayGroundProbeY = compensatedEnemyY;
         replayNeedsGrounding = true;
         replayGroundAttempts = 0;
+
+        // The replay position was initialized before this request. Probe now,
+        // using the same area, distance and world-frame checks as the retry loop.
+        if (NetworkClient.active && replayOwnsPosition && !string.IsNullOrEmpty(replayArea))
+            ApplyCullState(ShouldCullForLocalPlayer());
     }
 
     private void TryGroundReplay(GameManager gm)
@@ -103,6 +111,9 @@ public class MPCorpseLocalCuller : MonoBehaviour
         worldZ = enemyWorldPosition.worldZ;
         isDungeonSpawn = enemyWorldPosition.isDungeonSpawn;
         dungeonInstanceId = enemyWorldPosition.PresentationDungeonInstanceId;
+        isBuildingSpawn = enemyWorldPosition.IsBuildingSpawn;
+        buildingMapId = enemyWorldPosition.PresentationMapId;
+        buildingKey = enemyWorldPosition.PresentationBuildingKey;
         hasWorldPosition = true;
 
         RefreshCaches();
@@ -233,6 +244,11 @@ public class MPCorpseLocalCuller : MonoBehaviour
                 Vector3.Distance(gm.PlayerObject.transform.position, transform.position) > CullDistanceUnity;
         }
         if (!hasWorldPosition) return false;
+        var localEnter = gm != null ? gm.PlayerEnterExit : null;
+        if (isBuildingSpawn || (localEnter != null && localEnter.IsPlayerInsideBuilding))
+        {
+            if (!isBuildingSpawn || !PositionMultiplayer.LocalBuildingMatches(buildingMapId, buildingKey)) return true;
+        }
 
         if (gm == null || gm.PlayerObject == null || gm.PlayerGPS == null)
             return false;

@@ -275,6 +275,7 @@ private PlayerMultiplayer targetPlayer; // Cached reference
         // This guard only adds MP enemy-vs-enemy protection; players remain valid.
         public bool IsQuestInfightingTargetBlocked(DaggerfallEntityBehaviour candidate)
         {
+            if (candidate != null && !EnemyWorldPosition.CanInteract(gameObject, candidate.gameObject)) return true;
             if (!IsMultiplayerActive() || candidate == null ||
                 IsCurrentPlayerTarget(candidate) || IsSinglePlayerAdvanced(candidate) ||
                 IsUnderPlayerMultiplayer(candidate) || candidate.EntityType == EntityTypes.Player)
@@ -761,7 +762,7 @@ private DaggerfallEntityBehaviour FindCachedPlayerEntityByNetId(uint netId)
         // Find the closest PlayerMultiplayer in the scene.
         //
         // Multiplayer distance is not always the same as raw Unity distance:
-        // - Exterior / building-interior enemies need DF X/Z distance so players in a
+        // - Buildings match by map and door key. Exterior enemies need DF X/Z distance so players in a
         //   different world location but similar local Unity coordinates are ignored.
         // - Dungeon enemies must NOT use DF X/Z distance because dungeon enemies and
         //   players are anchored to the dungeon entrance while the player moves in the
@@ -827,6 +828,7 @@ private DaggerfallEntityBehaviour FindCachedPlayerEntityByNetId(uint netId)
                 {
                     PlayerMultiplayer currentPM = player.GetComponent<PlayerMultiplayer>();
                     if (currentPM != null && !IsUntargetableMultiplayerPlayer(currentPM) &&
+                        (worldPosition == null || worldPosition.MatchesPlayerContext(currentPM.GetComponent<PositionMultiplayer>())) &&
                         DaggerfallWorkshop.NetworkDungeonGrid.SharesDungeon(transform.position,
                             worldPosition != null ? worldPosition.PresentationDungeonInstanceId : null, currentPM))
                         return player;
@@ -851,6 +853,15 @@ private DaggerfallEntityBehaviour FindCachedPlayerEntityByNetId(uint netId)
                 !GuardHostility.SharesGuardLocation(cachedGuardSetup, candidate)) return false;
 
             EnemyWorldPosition ewp = worldPosition != null ? worldPosition : GetComponent<EnemyWorldPosition>();
+            if (ewp != null && !ewp.isDungeonSpawn)
+            {
+                if (!ewp.MatchesPlayerContext(candidate.GetComponent<PositionMultiplayer>())) return false;
+                if (ewp.IsBuildingSpawn)
+                {
+                    score = (candidate.transform.position - transform.position).sqrMagnitude;
+                    return true;
+                }
+            }
             float dy = candidate.transform.position.y - transform.position.y;
             float absY = Mathf.Abs(dy);
 
@@ -946,7 +957,7 @@ public void SetTarget(DaggerfallEntityBehaviour newTarget)
     ClearTargetIfDisconnected();
 
     // Check if the new target is null or has been destroyed
-    if (newTarget == null || newTarget.Equals(null))
+    if (newTarget == null || newTarget.Equals(null) || !EnemyWorldPosition.CanInteract(gameObject, newTarget.gameObject))
     {
         // Debug.LogWarning($"[SetTarget] {gameObject.name} LOST its target! Previous Target: {player?.name}");
         player = null;
@@ -1184,6 +1195,14 @@ public void SetTarget(DaggerfallEntityBehaviour newTarget)
 
     if (!RefreshNetworkSensingEntity()) return;
 
+    if (player != null && !EnemyWorldPosition.CanInteract(gameObject, player.gameObject))
+    {
+        player = null;
+        targetPlayer = null;
+        playerInSight = false;
+        wouldBeSpawnedInClassic = false;
+        ClearTargetTracking("building-context-changed");
+    }
     ClearPlayerAdvancedTargetInMultiplayer("FixedUpdateStart");
     ClearUntargetableMultiplayerPlayerTargets("FixedUpdateStart");
 
